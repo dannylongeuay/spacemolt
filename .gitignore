@@ -115,3 +115,6 @@ dist
 # direnv / nix
 .direnv/
 result
+
+# bot memory (learned belts/prices)
+data/

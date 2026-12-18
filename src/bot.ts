@@ -1,0 +1,290 @@
+import { type Account, SpacemoltError } from "@spacemolt/lib";
+import { config } from "./config.ts";
+import { log, sleep } from "./log.ts";
+import type { Memory, PoiInfo } from "./memory.ts";
+import {
+	chartCurrentSystem,
+	dockAtNearestStation,
+	goToPoi,
+	goToSystem,
+	observeDeposits,
+} from "./nav.ts";
+import { type Catalog, sellCargo } from "./trade.ts";
+import { applyUpgrades } from "./upgrade.ts";
+
+/** Belts the bot can mine with a mining laser. */
+const MINABLE_TYPES = new Set(["asteroid_belt", "asteroid"]);
+
+type Target =
+	| { kind: "mine"; poi: PoiInfo }
+	| { kind: "explore"; systemId: string }
+	| { kind: "idle" };
+
+export class MinerBot {
+	/** Bought modules waiting to be installed: never sold. */
+	private readonly keep = new Set<string>();
+
+	constructor(
+		private readonly account: Account,
+		private readonly memory: Memory,
+		private readonly catalog: Catalog,
+		private readonly signal: AbortSignal,
+	) {}
+
+	/** Units in cargo the bot would sell (everything but modules awaiting install). */
+	private get sellableCargo(): number {
+		return (this.account.cargo ?? [])
+			.filter((c) => !this.keep.has(c.item_id))
+			.reduce((n, c) => n + c.quantity, 0);
+	}
+
+	private get cargoFull(): boolean {
+		const s = this.account.ship;
+		return !!s && s.cargo_used >= s.cargo_capacity;
+	}
+
+	/** Jump distances from `start` over charted connections, up to `limit`. */
+	private distances(
+		start: string,
+		limit = Number.POSITIVE_INFINITY,
+	): Map<string, number> {
+		const dist = new Map([[start, 0]]);
+		const queue = [start];
+		while (queue.length) {
+			const id = queue.shift() as string;
+			const d = dist.get(id) as number;
+			if (d >= limit) continue;
+			for (const next of this.memory.system(id)?.connections ?? []) {
+				if (dist.has(next)) continue;
+				dist.set(next, d + 1);
+				queue.push(next);
+			}
+		}
+		return dist;
+	}
+
+	/** Systems within range of home (charted or not), excluding other empires. */
+	private inRange(): Map<string, number> {
+		const range = this.distances(config.homeSystem, config.maxJumps);
+		for (const id of range.keys()) {
+			const empire = this.memory.empire(id) ?? this.memory.system(id)?.empire;
+			if (empire !== undefined && empire !== config.allowedEmpire)
+				range.delete(id);
+		}
+		return range;
+	}
+
+	private hops(systemId: string): number {
+		const here = this.account.location?.system_id ?? config.homeSystem;
+		return this.distances(here).get(systemId) ?? config.maxJumps * 2;
+	}
+
+	/** Estimated credits per unit of a deposit. */
+	private value(itemId: string): number {
+		return (
+			this.memory.price(itemId) ?? this.catalog.item(itemId)?.base_value ?? 1
+		);
+	}
+
+	private chooseTarget(): Target {
+		const now = Date.now();
+		const range = this.inRange();
+		const belts = this.memory
+			.pois()
+			.filter((p) => MINABLE_TYPES.has(p.type) && range.has(p.systemId));
+
+		// 1. Best known belt with ore left, discounted by distance.
+		let best: { poi: PoiInfo; score: number } | undefined;
+		for (const poi of belts) {
+			if (!poi.seenAt || now - poi.seenAt > config.staleAfterMs) continue;
+			const score =
+				(poi.deposits ?? [])
+					.filter((d) => d.remaining === -1 || (d.remaining ?? 0) > 0)
+					.reduce(
+						(sum, d) =>
+							sum + this.value(d.item_id) * ((d.richness ?? 50) / 100),
+						0,
+					) /
+				(1 + this.hops(poi.systemId));
+			if (score > 0 && (!best || score > best.score)) best = { poi, score };
+		}
+		if (best) return { kind: "mine", poi: best.poi };
+
+		// 2. Unvisited or stale belts, nearest first.
+		const unknown = belts
+			.filter((p) => !p.seenAt || now - p.seenAt > config.staleAfterMs)
+			.sort(
+				(a, b) =>
+					this.hops(a.systemId) - this.hops(b.systemId) ||
+					(a.seenAt ?? 0) - (b.seenAt ?? 0),
+			);
+		if (unknown[0]) return { kind: "mine", poi: unknown[0] };
+
+		// 3. In-range systems we have never charted, nearest first.
+		const uncharted = [...range.keys()]
+			.filter((s) => !this.memory.system(s))
+			.sort((a, b) => this.hops(a) - this.hops(b))[0];
+		if (uncharted) return { kind: "explore", systemId: uncharted };
+
+		return { kind: "idle" };
+	}
+
+	/** Repair, refuel, sell, upgrade. Assumes docked. */
+	private async serviceAtStation(): Promise<void> {
+		const s = this.account.commands.spacemolt;
+		const ship = this.account.ship;
+		if (ship && ship.hull < ship.max_hull * config.repairBelow) {
+			const r = await s.repair({});
+			log.info(`repaired hull (${r.delta?.details?.cost ?? "?"}cr)`);
+		}
+		if (ship && ship.fuel < ship.max_fuel * config.refuelBelow) {
+			const r = await s.refuel({});
+			log.info(`refuelled (${r.delta?.details?.cost ?? "?"}cr)`);
+		}
+		await sellCargo(this.account, this.memory, this.catalog, this.keep);
+		await applyUpgrades(
+			this.account,
+			(id) => (this.catalog.item(id) as { slot?: string } | undefined)?.slot,
+			this.keep,
+		);
+		// Sell any modules the upgrades replaced.
+		if (this.sellableCargo > 0) {
+			await sellCargo(this.account, this.memory, this.catalog, this.keep);
+		}
+		log.info(`credits: ${this.account.credits}`);
+	}
+
+	/** Mine at the current POI until the hold is full or the deposit gives out. */
+	private async mineHere(): Promise<void> {
+		const poiId = this.account.location?.poi_id;
+		const used = () => this.account.ship?.cargo_used ?? 0;
+		const start = used();
+		let misses = 0;
+		while (!this.signal.aborted && !this.cargoFull) {
+			try {
+				const before = used();
+				await this.account.commands.spacemolt.mine();
+				// A tick can yield nothing (low mining power vs richness); give up
+				// only after several empty ticks in a row.
+				misses = used() > before ? 0 : misses + 1;
+				if (misses >= 5) {
+					log.info("stopped mining: no yield");
+					break;
+				}
+			} catch (err) {
+				if (
+					err instanceof SpacemoltError &&
+					["depleted", "deposit_too_sparse", "cargo_full"].includes(err.code)
+				) {
+					if (err.code !== "cargo_full" && poiId)
+						this.memory.markExhausted(poiId);
+					log.info(`stopped mining: ${err.code}`);
+					break;
+				}
+				throw err;
+			}
+		}
+		observeDeposits(this.account, this.memory);
+		const s = this.account.ship;
+		log.info(
+			`mined ${used() - start} units (cargo ${s?.cargo_used}/${s?.cargo_capacity})`,
+		);
+	}
+
+	private async step(): Promise<void> {
+		const loc = this.account.location;
+		if (loc?.system_id && !this.memory.system(loc.system_id))
+			await chartCurrentSystem(this.account, this.memory);
+
+		// Hold has cargo worth selling, or the ship needs service: head to a station.
+		const s = this.account.ship;
+		const needsService =
+			!!s && (s.fuel < s.max_fuel * 0.5 || s.hull < s.max_hull * 0.5);
+		if (
+			this.cargoFull ||
+			needsService ||
+			(loc?.docked_at && this.sellableCargo > 0)
+		) {
+			await dockAtNearestStation(this.account, this.memory, config.homeSystem);
+			await this.serviceAtStation();
+			if (this.cargoFull) {
+				log.warn("cargo still full after selling; waiting");
+				await sleep(config.idleWaitMs, this.signal);
+			}
+			return;
+		}
+
+		const target = this.chooseTarget();
+		switch (target.kind) {
+			case "mine": {
+				log.info(`target: ${target.poi.name} (${target.poi.systemId})`);
+				await goToPoi(this.account, this.memory, target.poi.id);
+				observeDeposits(this.account, this.memory);
+				const hasOre = (this.account.location?.resources ?? []).some(
+					(r) => r.remaining === -1 || (r.remaining ?? 0) > 0,
+				);
+				if (hasOre) await this.mineHere();
+				else {
+					log.info(`${target.poi.name} is depleted`);
+					this.memory.markExhausted(target.poi.id);
+				}
+				// Partially filled hold and nothing left here: sell what we have.
+				if (this.sellableCargo > 0 && this.chooseTarget().kind !== "mine") {
+					await dockAtNearestStation(
+						this.account,
+						this.memory,
+						config.homeSystem,
+					);
+					await this.serviceAtStation();
+				}
+				return;
+			}
+			case "explore": {
+				// Check the owner on the galaxy map before jumping in.
+				if (this.memory.empire(target.systemId) === undefined) {
+					const sc = (
+						await this.account.commands.spacemolt.inspect({
+							id: target.systemId,
+						})
+					).structuredContent as { system?: { empire?: string } } | undefined;
+					const empire = sc?.system?.empire ?? "";
+					this.memory.recordEmpire(target.systemId, empire);
+					if (empire !== config.allowedEmpire) {
+						log.info(
+							`skipping ${target.systemId}: not ${config.allowedEmpire} space (${empire || "unclaimed"})`,
+						);
+						return;
+					}
+				}
+				log.info(`exploring ${target.systemId}`);
+				await goToSystem(this.account, this.memory, target.systemId);
+				return;
+			}
+			case "idle":
+				log.info("no minable ore known; docking and waiting");
+				await dockAtNearestStation(
+					this.account,
+					this.memory,
+					config.homeSystem,
+				);
+				if (this.sellableCargo > 0) await this.serviceAtStation();
+				await sleep(config.idleWaitMs, this.signal);
+				return;
+		}
+	}
+
+	async run(): Promise<void> {
+		log.info(
+			`bot started: ${this.account.player?.username ?? "?"}, credits ${this.account.credits}`,
+		);
+		while (!this.signal.aborted) {
+			try {
+				await this.step();
+			} catch (err) {
+				log.error(err instanceof Error ? err.message : err);
+				await sleep(config.errorBackoffMs, this.signal);
+			}
+		}
+		log.info("bot stopped");
+	}
+}

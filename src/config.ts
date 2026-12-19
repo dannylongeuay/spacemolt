@@ -11,12 +11,10 @@ export const config = {
 	repairBelow: 1,
 
 	/**
-	 * Sell instantly when the best bid is at least this fraction of the item's
-	 * reference price (lowest ask on the exchange, else catalog base value).
-	 * Otherwise the remainder is listed as a sell order.
+	 * Cargo is sold into bids at whatever they pay; the rest is listed once per
+	 * item (undercutting the lowest ask by this many credits), and anything
+	 * beyond an existing listing goes to station storage.
 	 */
-	fairBidRatio: 0.6,
-	/** Undercut the current lowest ask by this many credits when listing. */
 	undercutBy: 1,
 
 	/** Re-visit a known belt after this long even if it looked depleted. */
@@ -52,9 +50,19 @@ export const config = {
 	 * contracts) until they hold this many credits...
 	 */
 	bootstrapCredits: 5000,
+	/**
+	 * ...reinvesting in mining until they hold this fraction of the goal, then
+	 * saving the rest (no more upgrades or hulls)...
+	 */
+	bootstrapSaveFrom: 0.5,
 	/** ...and go back to it if credits fall below this fraction of that. */
 	rebootstrapBelow: 0.4,
 
+	/**
+	 * Miners with free contract slots fly to read the board at another station
+	 * in range when it hasn't been read for this long.
+	 */
+	contractTourMs: 30 * 60 * 1000,
 	/** Re-read a station's mission board at most this often. */
 	boardRefreshMs: 10 * 60 * 1000,
 	/** Mission runner: skip missions paying less than this many credits. */

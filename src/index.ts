@@ -1,5 +1,6 @@
 import { SpacemoltClient } from "@spacemolt/lib";
 import { MinerBot } from "./bot.ts";
+import { config } from "./config.ts";
 import { log, withPlayer } from "./log.ts";
 import { Memory } from "./memory.ts";
 import { MissionBot } from "./missions.ts";
@@ -131,6 +132,15 @@ for (const account of accounts) {
 		profile.role === "missions"
 			? new MissionBot(account, profile, memory, catalog, abort.signal)
 			: miner;
+	if (role !== miner) {
+		// Bootstrapping: reinvest in mining at first, then save towards the
+		// goal once halfway there, so the player actually reaches it.
+		const goal = profile.bootstrapCredits ?? config.bootstrapCredits;
+		miner.reserve = () =>
+			(account.credits ?? 0) >= goal * config.bootstrapSaveFrom
+				? goal
+				: config.creditReserve;
+	}
 	const p = new Player(account, profile, miner, role, abort.signal);
 	seats.push({ run: () => withPlayer(player, () => p.run()), close });
 }

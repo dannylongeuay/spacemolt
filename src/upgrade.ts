@@ -289,6 +289,8 @@ export async function applyUpgrades(
 	economy: Economy,
 	keep: Set<string>,
 	stations: PoiInfo[],
+	/** Credits never spent on upgrades. */
+	reserve: number = config.creditReserve,
 ): Promise<Shop | undefined> {
 	const here = account.location?.docked_at;
 	if (!here) return;
@@ -358,9 +360,7 @@ export async function applyUpgrades(
 		);
 
 		const credits = account.credits ?? 0;
-		const affordable = worth.filter(
-			(c) => credits - c.price >= config.creditReserve,
-		);
+		const affordable = worth.filter((c) => credits - c.price >= reserve);
 		let choice: Candidate | undefined;
 		for (const c of affordable) {
 			if (await fits(account, c)) {
@@ -383,7 +383,7 @@ export async function applyUpgrades(
 			}
 			if (next)
 				logChanged(
-					`next upgrade: ${describe(next)} (have ${credits}cr, reserve ${config.creditReserve}cr)`,
+					`next upgrade: ${describe(next)} (have ${credits}cr, reserve ${reserve}cr)`,
 				);
 			return;
 		}

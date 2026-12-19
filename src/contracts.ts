@@ -39,18 +39,41 @@ export class MiningContracts {
 	private maxMissions = 5;
 	/** When each station's board was last read, by base id. */
 	private readonly boardReadAt = new Map<string, number>();
+	/** When the miner last set out to read each station's board, by base id. */
+	private readonly tourAt = new Map<string, number>();
 	/** Contracts (template or mission ids) given up on. */
 	private readonly skip = new Set<string>();
 
 	constructor(
 		private readonly account: Account,
 		private readonly memory: Memory,
-		/** Ores seen at belts in range. */
+		/** Ores still to be had at belts in range. */
 		private readonly minableOres: () => Set<string>,
 	) {}
 
 	private get s(): Commands {
 		return this.account.commands.spacemolt;
+	}
+
+	/**
+	 * A station in `stations` (nearest first) whose board hasn't been read for
+	 * `contractTourMs`, when contract slots are free; else undefined.
+	 */
+	boardToCheck(stations: PoiInfo[]): PoiInfo | undefined {
+		if (this.active.length >= this.maxMissions) return undefined;
+		const now = Date.now();
+		const stale = (m: Map<string, number>, id: string) =>
+			now - (m.get(id) ?? 0) >= config.contractTourMs;
+		const pick = stations.find(
+			(p) =>
+				p.baseId &&
+				p.baseId !== this.account.location?.docked_at &&
+				stale(this.boardReadAt, p.baseId) &&
+				// Don't retry a station we couldn't reach until the next tour.
+				stale(this.tourAt, p.baseId),
+		);
+		if (pick?.baseId) this.tourAt.set(pick.baseId, now);
+		return pick;
 	}
 
 	/** Extra credits per unit of an ore that open contracts still need. */
@@ -81,8 +104,41 @@ export class MiningContracts {
 	async service(): Promise<PoiInfo | undefined> {
 		await this.refresh();
 		const detour = await this.turnIn();
+		await this.dropUnminable();
 		await this.take();
 		return detour;
+	}
+
+	/**
+	 * Abandon open contracts for ore no belt in range has any more: they have
+	 * no deadline and would hold a slot forever. Nothing was provided, so
+	 * abandoning costs nothing.
+	 */
+	private async dropUnminable(): Promise<void> {
+		const ores = this.minableOres();
+		let dropped = false;
+		for (const m of this.active) {
+			if (!isMining(m.type)) continue;
+			const missing = (m.objectives ?? []).find(
+				(o) => !o.completed && o.item_id && !ores.has(o.item_id),
+			);
+			if (!missing) continue;
+			log.info(
+				`abandoning contract "${m.title}": no ${missing.item_id} at belts in range`,
+			);
+			this.skip.add(m.template_id ?? m.mission_id);
+			await this.s
+				.abandon_mission({ id: m.mission_id })
+				.then(() => {
+					dropped = true;
+				})
+				.catch((err) =>
+					log.info(
+						`abandon failed: ${err instanceof Error ? err.message : err}`,
+					),
+				);
+		}
+		if (dropped) await this.refresh();
 	}
 
 	private async turnIn(): Promise<PoiInfo | undefined> {

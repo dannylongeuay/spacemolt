@@ -34,7 +34,9 @@ and range (`maxJumps`). Goal: one player per starting empire.
 A new player has little money, so every player whose role isn't mining starts
 by **bootstrapping**: it runs the mining bot (below), including mining
 contracts, until it holds `bootstrapCredits` (5,000 by default, per profile
-via `bootstrapCredits`). Then it turns to its role. If its credits later fall
+via `bootstrapCredits`). It reinvests in mining until halfway there
+(`bootstrapSaveFrom`), then stops buying upgrades and hulls and saves the
+rest. Then it turns to its role. If its credits later fall
 below `rebootstrapBelow` (40%) of that, it bootstraps again.
 
 To add one: add its profile, then register it with a code from
@@ -81,10 +83,14 @@ For a `miner` profile:
    is mined, so it is still sold). While one is open, its ore is valued at
    the market price plus the reward per unit still owed, so the bot prefers
    belts that yield it. A contract the station won't take is flown back to
-   the station that issued it.
+   the station that issued it. Contracts for ore no belt in range still has
+   are abandoned (they have no deadline and would hold a slot forever), and
+   with slots free it flies to read the board at another station in range
+   every `contractTourMs` (30 min).
 3. **Dock** at the nearest station: repair, refuel, then **sell**. It sells
-   instantly when a bid is fair (≥ `fairBidRatio` of the lowest ask); the rest
-   is listed as a sell order, undercutting the lowest ask.
+   into buy orders at whatever they pay; the rest is listed as one sell order
+   per item (undercutting the lowest ask), and anything more while that order
+   is unsold goes to station storage, so the market isn't flooded.
 4. **Upgrade**: picks upgrades dynamically, never spending below
    `creditReserve`. Every mining laser, cargo expander and ore extraction
    filter in the catalog is valued by the credits per hour it adds at the best

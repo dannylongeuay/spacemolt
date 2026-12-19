@@ -36,6 +36,11 @@ export class MinerBot {
 	private readonly shipyard: Shipyard;
 	/** Home system (from the profile, else where the ship started). */
 	private readonly home: string;
+	/**
+	 * Credits never spent on upgrades or hulls. A bootstrapping player raises
+	 * it to save towards its goal (see index.ts).
+	 */
+	reserve: () => number = () => config.creditReserve;
 	/** Mining contracts taken from mission boards. */
 	private readonly contracts: MiningContracts;
 
@@ -69,6 +74,7 @@ export class MinerBot {
 			memory,
 			this.economy,
 			profile.empire,
+			() => this.reserve(),
 		);
 		this.home = profile.homeSystem ?? account.location?.system_id ?? "unknown";
 	}
@@ -135,11 +141,20 @@ export class MinerBot {
 			.filter((p) => MINABLE_TYPES.has(p.type) && range.has(p.systemId));
 	}
 
-	/** Ores seen (deposits or mined) at belts in range. */
+	/**
+	 * Ores still to be had at belts in range: deposits not depleted, or any
+	 * ore seen or mined at a belt not checked for `staleAfterMs` (it may have
+	 * refilled).
+	 */
 	private minableOres(): Set<string> {
 		const ores = new Set<string>();
+		const now = Date.now();
 		for (const p of this.beltsInRange()) {
-			for (const d of p.deposits ?? []) ores.add(d.item_id);
+			const fresh = !!p.seenAt && now - p.seenAt <= config.staleAfterMs;
+			for (const d of p.deposits ?? [])
+				if (!fresh || d.remaining === -1 || (d.remaining ?? 0) > 0)
+					ores.add(d.item_id);
+			if (fresh && p.deposits) continue;
 			for (const mix of Object.values(p.yields ?? {}))
 				for (const id of Object.keys(mix)) ores.add(id);
 		}
@@ -242,6 +257,7 @@ export class MinerBot {
 			this.economy,
 			this.keep,
 			shops,
+			this.reserve(),
 		);
 		// Sell any modules the upgrades replaced.
 		if (this.sellableCargo > 0) {
@@ -381,6 +397,18 @@ export class MinerBot {
 				}
 				return;
 			}
+		}
+
+		// Free contract slots: read the boards at other stations in range now
+		// and then (contracts pay far more than ore).
+		const board = this.contracts.boardToCheck(this.stationsInRange());
+		if (board) {
+			log.info(`checking the mission board at ${board.name} for contracts`);
+			await goToPoi(this.account, this.memory, board.id);
+			log.info(`docking at ${board.name}`);
+			await this.account.commands.spacemolt.dock();
+			await this.serviceAtStation();
+			return;
 		}
 
 		const target = this.chooseTarget();

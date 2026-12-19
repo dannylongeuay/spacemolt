@@ -5,7 +5,12 @@ import type { Memory } from "./memory.ts";
 
 export type Catalog = Awaited<ReturnType<SpacemoltClient["catalog"]>>;
 
-/** Sell everything in cargo (except `keep`) at the docked station. */
+/**
+ * Sell everything in cargo (except `keep`) at the docked station: straight
+ * into buy orders at whatever they pay. What bids can't absorb is listed as
+ * one sell order per item (never stacked on an order we already have), and
+ * anything beyond that is put in station storage so the hold is free.
+ */
 export async function sellCargo(
 	account: Account,
 	memory: Memory,
@@ -23,59 +28,66 @@ export async function sellCargo(
 		).structuredContent?.items?.find((i) => i.item_id === item.item_id);
 		const baseValue = catalog.item(item.item_id)?.base_value ?? 0;
 
-		// Our own resting order for this item, if any: reuse its price instead of
-		// undercutting ourselves on every trip.
+		// Our own resting order for this item, if any.
 		const mine = (
 			await market.view_orders({ item_id: item.item_id, order_type: "sell" })
 		).structuredContent?.orders?.find((o) => o.remaining > 0);
 
-		const lowestAsk = listing?.best_sell ?? 0;
-		const reference =
-			mine?.price_each ?? (lowestAsk > 0 ? lowestAsk : baseValue);
-		if (lowestAsk > 0) memory.recordPrice(item.item_id, lowestAsk);
-		const fairBid = Math.ceil(reference * config.fairBidRatio);
-
 		let remaining = item.quantity;
 
-		// 1. Instant sale into bids that are fair.
-		const fairBidQty = (listing?.buy_orders ?? [])
-			.filter((b) => b.price_each >= fairBid)
-			.reduce((n, b) => n + b.quantity, 0);
-		const instantQty = Math.min(remaining, fairBidQty);
-		if (instantQty > 0 && fairBid > 0) {
+		// 1. Sell into every bid, whatever it pays.
+		const bidQty = listing?.buy_quantity ?? 0;
+		const instantQty = Math.min(remaining, bidQty);
+		if (instantQty > 0) {
 			const res = await account.commands.spacemolt.sell({
 				id: item.item_id,
 				quantity: instantQty,
 			});
-			const sold = res.delta?.details?.quantity_sold ?? instantQty;
-			log.info(`sold ${sold} ${name} at market (bid ${listing?.best_buy}cr)`);
+			const d = res.delta?.details;
+			const sold = d?.quantity_sold ?? instantQty;
+			log.info(
+				`sold ${sold} ${name} into bids (best ${listing?.best_buy}cr${d?.total_earned !== undefined ? `, +${d.total_earned}cr` : ""})`,
+			);
+			// What it really fetches: the price the ore is valued at.
+			if (listing?.best_buy) memory.recordPrice(item.item_id, listing.best_buy);
 			remaining -= sold;
 		}
 		if (remaining <= 0) continue;
 
-		// 2. List the rest as a sell order.
-		const price =
-			mine?.price_each ??
-			Math.max(
-				lowestAsk > 0 ? lowestAsk - config.undercutBy : baseValue,
-				fairBid,
-				1,
-			);
-		if (price <= (listing?.best_buy ?? 0)) {
-			// Bids at or above our ask: just sell into them.
-			await account.commands.spacemolt.sell({
-				id: item.item_id,
+		// 2. One sell order per item: list only if we have none resting.
+		if (!mine) {
+			const ask = listing?.best_sell ?? 0;
+			const price = Math.max(ask > 0 ? ask - config.undercutBy : baseValue, 1);
+			await market.create_sell_order({
+				item_id: item.item_id,
 				quantity: remaining,
+				price_each: price,
 			});
-			log.info(`sold ${remaining} ${name} at market`);
+			log.info(`listed ${remaining} ${name} at ${price}cr each`);
 			continue;
 		}
-		await market.create_sell_order({
-			item_id: item.item_id,
-			quantity: remaining,
-			price_each: price,
-		});
-		log.info(`listed ${remaining} ${name} at ${price}cr each`);
+
+		// 3. Already listed and unsold: store the rest rather than flood the
+		// market (or carry it around).
+		try {
+			await account.commands.spacemolt_storage.deposit({
+				item_id: item.item_id,
+				quantity: remaining,
+			});
+			log.info(
+				`stored ${remaining} ${name} (no bids; ${mine.remaining} already listed at ${mine.price_each}cr)`,
+			);
+		} catch (err) {
+			// No storage here: list it after all, at our existing price.
+			log.info(
+				`storing ${name} failed (${err instanceof Error ? err.message : err}); listing it`,
+			);
+			await market.create_sell_order({
+				item_id: item.item_id,
+				quantity: remaining,
+				price_each: mine.price_each,
+			});
+		}
 	}
 }
 
@@ -104,8 +116,9 @@ function itemName(catalog: Catalog, itemId: string): string {
 }
 
 /**
- * Record the lowest ask for every item listed at the docked station, so ore
- * is valued at current prices even before the bot has sold any.
+ * Record a price for every item on the docked station's market, so ore is
+ * valued at current prices even before the bot has sold any: the best bid
+ * (what it really sells for), else the lowest ask.
  */
 export async function recordMarketPrices(
 	account: Account,
@@ -118,7 +131,10 @@ export async function recordMarketPrices(
 				.view_market({})
 				.catch(() => undefined)
 		)?.structuredContent?.items ?? [];
-	for (const i of items)
-		if (i.best_sell > 0 && i.sell_quantity > 0)
+	for (const i of items) {
+		if (i.best_buy > 0 && i.buy_quantity > 0)
+			memory.recordPrice(i.item_id, i.best_buy);
+		else if (i.best_sell > 0 && i.sell_quantity > 0)
 			memory.recordPrice(i.item_id, i.best_sell);
+	}
 }

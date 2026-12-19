@@ -79,6 +79,8 @@ export class Shipyard {
 		private readonly economy: Economy,
 		/** Hull classes of this empire (or neutral) only. */
 		private readonly empire: string,
+		/** Credits never spent on hulls. */
+		private readonly reserve: () => number = () => config.creditReserve,
 	) {}
 
 	private get cmd() {
@@ -189,7 +191,7 @@ export class Shipyard {
 		const lasers = (this.catalog.items as readonly ModuleCost[])
 			.filter((m) => usable(m) && (m.mining_power ?? 0) > 0)
 			.sort((x, y) => (y.mining_power ?? 0) - (x.mining_power ?? 0));
-		const laserBudget = (credits - config.creditReserve) / 2;
+		const laserBudget = (credits - this.reserve()) / 2;
 		const potential = (c: ShipClassStats) => {
 			let slots = c.utility_slots - mods.length;
 			let cpuLeft = c.cpu_capacity - cpu;
@@ -273,7 +275,7 @@ export class Shipyard {
 				continue;
 			}
 			const price = q.credits_only_total;
-			if (credits - price < config.creditReserve) {
+			if (credits - price < this.reserve()) {
 				refused.push(`${o.cls.id}: costs ${price}cr`);
 				continue;
 			}

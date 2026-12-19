@@ -3,7 +3,7 @@ import { config } from "./config.ts";
 import { Economy } from "./economy.ts";
 import { Shipyard } from "./hull.ts";
 import { log, sleep } from "./log.ts";
-import type { Memory, PoiInfo } from "./memory.ts";
+import { filterKey, type Memory, type PoiInfo } from "./memory.ts";
 import {
 	chartCurrentSystem,
 	dockAtNearestStation,
@@ -27,7 +27,7 @@ export class MinerBot {
 	/** Bought modules waiting to be installed: never sold. */
 	private readonly keep = new Set<string>();
 	/** Measured mining speed. */
-	private readonly perf = new Perf();
+	private readonly perf: Perf;
 	/** Credits per hour at belts, for choosing belts, upgrades and hulls. */
 	private readonly economy: Economy;
 	/** Hull commissions and swaps. */
@@ -38,7 +38,13 @@ export class MinerBot {
 		private readonly memory: Memory,
 		private readonly catalog: Catalog,
 		private readonly signal: AbortSignal,
+		/** Mining speeds measured in earlier runs (from the store). */
+		miningSpeed?: Map<number, number>,
 	) {
+		this.perf = new Perf((power, spu) =>
+			memory.enqueue((st) => st.saveMiningSpeed(power, spu)),
+		);
+		if (miningSpeed) this.perf.load(miningSpeed);
 		this.economy = new Economy(
 			memory,
 			catalog,
@@ -271,8 +277,22 @@ export class MinerBot {
 			mined[id] = d;
 			worth += d * this.economy.price(id);
 		}
+		const filters = filterKey(this.economy.fitOf(this.account, power).filters);
 		if (poiId && Object.keys(mined).length)
-			this.memory.recordYield(poiId, mined);
+			this.memory.recordYield(poiId, filters, mined);
+		const units = used() - start;
+		this.memory.enqueue((st) =>
+			st.saveRun({
+				poiId,
+				power,
+				filterKey: filters,
+				startedAt,
+				endedAt: Date.now(),
+				units,
+				mix: mined,
+				worth,
+			}),
+		);
 		const s = this.account.ship;
 		const mix = Object.entries(mined)
 			.sort((a, b) => b[1] - a[1])

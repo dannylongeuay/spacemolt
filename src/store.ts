@@ -1,0 +1,222 @@
+import { SQL } from "bun";
+import { log } from "./log.ts";
+import type { Deposit, PoiInfo, SystemInfo } from "./memory.ts";
+import { migrate } from "./migrations.ts";
+
+/** Everything the bot knows about the world, as loaded from the store. */
+export interface WorldSnapshot {
+	systems: SystemInfo[];
+	pois: PoiInfo[];
+	prices: { itemId: string; price: number; at: number }[];
+	empires: Record<string, string>;
+}
+
+/** One finished mining run, for history. */
+export interface MiningRun {
+	poiId?: string;
+	power: number;
+	filterKey: string;
+	startedAt: number;
+	endedAt: number;
+	units: number;
+	mix: Record<string, number>;
+	worth: number;
+}
+
+/** Writes the bot makes as it learns; see Memory and Perf. */
+export interface Persistence {
+	saveSystem(sys: SystemInfo): Promise<void>;
+	savePoiMeta(poi: PoiInfo): Promise<void>;
+	saveDeposits(
+		poiId: string,
+		deposits: Deposit[],
+		seenAt: number,
+	): Promise<void>;
+	addYield(
+		poiId: string,
+		filterKey: string,
+		mined: Record<string, number>,
+	): Promise<void>;
+	savePrice(itemId: string, price: number, at: number): Promise<void>;
+	saveEmpire(systemId: string, empire: string): Promise<void>;
+	saveMiningSpeed(power: number, secsPerUnit: number): Promise<void>;
+	saveRun(run: MiningRun): Promise<void>;
+}
+
+const ts = (ms: number) => new Date(ms);
+const ms = (d: Date | string | null | undefined) =>
+	d ? new Date(d).getTime() : undefined;
+
+/**
+ * Postgres-backed store (Neon). World knowledge is shared by all players;
+ * per-player rows are keyed by `player` (the game username).
+ */
+export class Store implements Persistence {
+	private constructor(
+		private readonly sql: SQL,
+		readonly player: string,
+	) {}
+
+	/**
+	 * Migrate over the direct connection, then open a small pool on the
+	 * pooled one. Prepared statements are off for the transaction-mode pooler.
+	 */
+	static async open(opts: {
+		url: string;
+		directUrl?: string;
+		player: string;
+	}): Promise<Store> {
+		const applied = await migrate(opts.directUrl ?? opts.url);
+		if (applied.length) log.info(`applied migrations: ${applied.join(", ")}`);
+		const sql = new SQL(opts.url, { max: 4, prepare: false, idleTimeout: 60 });
+		return new Store(sql, opts.player);
+	}
+
+	async close(): Promise<void> {
+		await this.sql.close({ timeout: 5 });
+	}
+
+	async loadWorld(): Promise<WorldSnapshot> {
+		const [systems, pois, yields, prices, empires] = await Promise.all([
+			this.sql`SELECT id, empire, connections, pois, charted_at FROM systems`,
+			this
+				.sql`SELECT id, system_id, type, name, base_id, deposits, seen_at FROM pois`,
+			this.sql`SELECT poi_id, filter_key, item_id, units FROM poi_yields`,
+			this.sql`SELECT item_id, price, observed_at FROM prices`,
+			this.sql`SELECT system_id, empire FROM empires`,
+		]);
+
+		const byPoi = new Map<string, Record<string, Record<string, number>>>();
+		for (const y of yields) {
+			const mixes = byPoi.get(y.poi_id) ?? {};
+			mixes[y.filter_key] ??= {};
+			(mixes[y.filter_key] as Record<string, number>)[y.item_id] = y.units;
+			byPoi.set(y.poi_id, mixes);
+		}
+
+		return {
+			systems: systems.map((s: Record<string, unknown>) => ({
+				id: s.id as string,
+				empire: (s.empire as string | null) ?? undefined,
+				connections: s.connections as string[],
+				pois: s.pois as string[],
+				chartedAt: ms(s.charted_at as Date) ?? 0,
+			})),
+			pois: pois.map((p: Record<string, unknown>) => ({
+				id: p.id as string,
+				systemId: p.system_id as string,
+				type: p.type as string,
+				name: p.name as string,
+				baseId: (p.base_id as string | null) ?? undefined,
+				deposits: (p.deposits as Deposit[] | null) ?? undefined,
+				seenAt: ms(p.seen_at as Date | null),
+				yields: byPoi.get(p.id as string),
+			})),
+			prices: prices.map((r: Record<string, unknown>) => ({
+				itemId: r.item_id as string,
+				price: r.price as number,
+				at: ms(r.observed_at as Date) ?? 0,
+			})),
+			empires: Object.fromEntries(
+				empires.map((e: { system_id: string; empire: string }) => [
+					e.system_id,
+					e.empire,
+				]),
+			),
+		};
+	}
+
+	async loadMiningSpeed(): Promise<Map<number, number>> {
+		const rows = await this.sql`
+			SELECT power, secs_per_unit FROM player_mining_speed
+			WHERE player = ${this.player}`;
+		return new Map(
+			rows.map((r: { power: number; secs_per_unit: number }) => [
+				r.power,
+				r.secs_per_unit,
+			]),
+		);
+	}
+
+	async saveSystem(sys: SystemInfo): Promise<void> {
+		await this.sql`
+			INSERT INTO systems (id, empire, connections, pois, charted_at)
+			VALUES (${sys.id}, ${sys.empire ?? null}, ${this.sql.json(sys.connections)},
+				${this.sql.json(sys.pois)}, ${ts(sys.chartedAt)})
+			ON CONFLICT (id) DO UPDATE SET
+				empire = EXCLUDED.empire, connections = EXCLUDED.connections,
+				pois = EXCLUDED.pois, charted_at = EXCLUDED.charted_at`;
+	}
+
+	/** Name, type and station of a POI; leaves its deposits alone. */
+	async savePoiMeta(poi: PoiInfo): Promise<void> {
+		await this.sql`
+			INSERT INTO pois (id, system_id, type, name, base_id)
+			VALUES (${poi.id}, ${poi.systemId}, ${poi.type}, ${poi.name}, ${poi.baseId ?? null})
+			ON CONFLICT (id) DO UPDATE SET
+				system_id = EXCLUDED.system_id, type = EXCLUDED.type,
+				name = EXCLUDED.name, base_id = EXCLUDED.base_id`;
+	}
+
+	/** Latest deposits seen at a POI; an older observation never overwrites a newer one. */
+	async saveDeposits(
+		poiId: string,
+		deposits: Deposit[],
+		seenAt: number,
+	): Promise<void> {
+		await this.sql`
+			UPDATE pois SET deposits = ${this.sql.json(deposits)}, seen_at = ${ts(seenAt)}
+			WHERE id = ${poiId} AND (seen_at IS NULL OR seen_at <= ${ts(seenAt)})`;
+	}
+
+	/** Add a run to a belt's ore mix, halving what was there (same rule as Memory). */
+	async addYield(
+		poiId: string,
+		filterKey: string,
+		mined: Record<string, number>,
+	): Promise<void> {
+		await this.sql.begin(async (tx) => {
+			await tx`
+				UPDATE poi_yields SET units = units / 2, updated_at = now()
+				WHERE poi_id = ${poiId} AND filter_key = ${filterKey}`;
+			for (const [itemId, units] of Object.entries(mined))
+				await tx`
+					INSERT INTO poi_yields (poi_id, filter_key, item_id, units)
+					VALUES (${poiId}, ${filterKey}, ${itemId}, ${units})
+					ON CONFLICT (poi_id, filter_key, item_id) DO UPDATE SET
+						units = poi_yields.units + EXCLUDED.units, updated_at = now()`;
+		});
+	}
+
+	async savePrice(itemId: string, price: number, at: number): Promise<void> {
+		await this.sql`
+			INSERT INTO prices (item_id, price, observed_at)
+			VALUES (${itemId}, ${price}, ${ts(at)})
+			ON CONFLICT (item_id) DO UPDATE SET
+				price = EXCLUDED.price, observed_at = EXCLUDED.observed_at
+			WHERE prices.observed_at <= EXCLUDED.observed_at`;
+	}
+
+	async saveEmpire(systemId: string, empire: string): Promise<void> {
+		await this.sql`
+			INSERT INTO empires (system_id, empire) VALUES (${systemId}, ${empire})
+			ON CONFLICT (system_id) DO UPDATE SET empire = EXCLUDED.empire`;
+	}
+
+	async saveMiningSpeed(power: number, secsPerUnit: number): Promise<void> {
+		await this.sql`
+			INSERT INTO player_mining_speed (player, power, secs_per_unit)
+			VALUES (${this.player}, ${power}, ${secsPerUnit})
+			ON CONFLICT (player, power) DO UPDATE SET
+				secs_per_unit = EXCLUDED.secs_per_unit, updated_at = now()`;
+	}
+
+	async saveRun(run: MiningRun): Promise<void> {
+		await this.sql`
+			INSERT INTO mining_runs
+				(player, poi_id, power, filter_key, started_at, ended_at, units, mix, worth)
+			VALUES (${this.player}, ${run.poiId ?? null}, ${run.power}, ${run.filterKey},
+				${ts(run.startedAt)}, ${ts(run.endedAt)}, ${run.units},
+				${this.sql.json(run.mix)}, ${run.worth})`;
+	}
+}

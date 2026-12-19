@@ -1,0 +1,123 @@
+import { SQL } from "bun";
+
+/**
+ * Schema migrations, applied in order and recorded in schema_migrations.
+ * Never edit a migration once released; add a new one.
+ *
+ * World tables (systems, pois, poi_yields, prices, empires) are knowledge
+ * shared by every player. Player tables are keyed by the player's username.
+ */
+export const migrations: { version: number; name: string; sql: string }[] = [
+	{
+		version: 1,
+		name: "initial schema",
+		sql: `
+			CREATE TABLE systems (
+				id          text PRIMARY KEY,
+				empire      text,
+				connections jsonb NOT NULL DEFAULT '[]',
+				pois        jsonb NOT NULL DEFAULT '[]',
+				charted_at  timestamptz NOT NULL
+			);
+
+			CREATE TABLE pois (
+				id        text PRIMARY KEY,
+				system_id text NOT NULL,
+				type      text NOT NULL,
+				name      text NOT NULL,
+				base_id   text,
+				deposits  jsonb,
+				seen_at   timestamptz
+			);
+			CREATE INDEX pois_system_id_idx ON pois (system_id);
+
+			-- Ore mix mined at a belt, per set of fitted extraction filters
+			-- (filter_key: sorted filtered resource ids joined by ',').
+			-- Older runs are decayed: each run halves the existing units.
+			CREATE TABLE poi_yields (
+				poi_id     text NOT NULL REFERENCES pois (id) ON DELETE CASCADE,
+				filter_key text NOT NULL DEFAULT '',
+				item_id    text NOT NULL,
+				units      double precision NOT NULL,
+				updated_at timestamptz NOT NULL DEFAULT now(),
+				PRIMARY KEY (poi_id, filter_key, item_id)
+			);
+
+			-- Latest lowest ask seen per item.
+			CREATE TABLE prices (
+				item_id     text PRIMARY KEY,
+				price       double precision NOT NULL,
+				observed_at timestamptz NOT NULL
+			);
+
+			-- Owning empire per system from the galaxy map ('' = unclaimed).
+			CREATE TABLE empires (
+				system_id text PRIMARY KEY,
+				empire    text NOT NULL
+			);
+
+			-- Measured seconds per unit mined, per player and mining power.
+			CREATE TABLE player_mining_speed (
+				player        text NOT NULL,
+				power         integer NOT NULL,
+				secs_per_unit double precision NOT NULL,
+				updated_at    timestamptz NOT NULL DEFAULT now(),
+				PRIMARY KEY (player, power)
+			);
+
+			-- One row per mining run, for history and earnings analysis.
+			CREATE TABLE mining_runs (
+				id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+				player     text NOT NULL,
+				poi_id     text,
+				power      integer NOT NULL,
+				filter_key text NOT NULL DEFAULT '',
+				started_at timestamptz NOT NULL,
+				ended_at   timestamptz NOT NULL,
+				units      integer NOT NULL,
+				mix        jsonb NOT NULL,
+				worth      double precision NOT NULL
+			);
+			CREATE INDEX mining_runs_player_ended_idx ON mining_runs (player, ended_at DESC);
+		`,
+	},
+];
+
+/** Arbitrary constant for the migration advisory lock. */
+const LOCK_KEY = 7_242_911_001;
+
+/**
+ * Apply pending migrations. Use a direct (unpooled) connection: the advisory
+ * lock is session-level, which a transaction-mode pooler can't hold. The lock
+ * keeps several bots starting at once from migrating concurrently.
+ */
+export async function migrate(url: string): Promise<number[]> {
+	const sql = new SQL(url, { max: 1 });
+	try {
+		await sql`SELECT pg_advisory_lock(${LOCK_KEY})`;
+		await sql`
+			CREATE TABLE IF NOT EXISTS schema_migrations (
+				version    integer PRIMARY KEY,
+				name       text NOT NULL,
+				applied_at timestamptz NOT NULL DEFAULT now()
+			)`;
+		const done = new Set(
+			(await sql`SELECT version FROM schema_migrations`).map(
+				(r: { version: number }) => r.version,
+			),
+		);
+		const applied: number[] = [];
+		for (const m of migrations) {
+			if (done.has(m.version)) continue;
+			await sql.begin(async (tx) => {
+				await tx.unsafe(m.sql);
+				await tx`INSERT INTO schema_migrations (version, name) VALUES (${m.version}, ${m.name})`;
+			});
+			applied.push(m.version);
+		}
+		await sql`SELECT pg_advisory_unlock(${LOCK_KEY})`;
+		return applied;
+	} finally {
+		await sql.close();
+	}
+}

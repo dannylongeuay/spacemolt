@@ -27,8 +27,8 @@ Uses [`@spacemolt/lib`](https://github.com/SpaceMolt/spacemolt-lib).
    to a station, times the value of the ore mix actually mined there (priced
    at the latest market asks, minus ores the fitted filters reject). It
    charts unknown systems and belts as it goes. Without a survey scanner, ore
-   is only visible on arrival. What it learns is held in memory only; nothing
-   is written to disk, so after a restart it re-charts nearby space.
+   is only visible on arrival. What it learns is persisted when a database is
+   configured (see [State](#state)); otherwise it re-charts after a restart.
 2. **Mine** until the hold is full or the deposit gives out.
 3. **Dock** at the nearest station: repair, refuel, then **sell**. It sells
    instantly when a bid is fair (≥ `fairBidRatio` of the lowest ask); the rest
@@ -55,6 +55,24 @@ Uses [`@spacemolt/lib`](https://github.com/SpaceMolt/spacemolt-lib).
 Ctrl+C finishes the current action and stops. All tunables are in
 `src/config.ts`.
 
+## State
+
+With `DATABASE_URL` set (Neon Postgres; `neon env pull` writes it to `.env`),
+the bot loads what it has learned at startup and writes changes in the
+background: charted systems, stations and belts, deposits, the ore mix mined at
+each belt (per set of extraction filters), market prices, and its measured
+mining speed. Every mining run is also recorded in `mining_runs`.
+
+- World knowledge is shared by all players; mining speed and runs are per
+  player (the game username).
+- Schema migrations live in `src/migrations.ts` and run at startup over
+  `DATABASE_URL_UNPOOLED` (direct connection, advisory-locked so several bots
+  can start at once). Normal queries use the pooled `DATABASE_URL`.
+- If the database is unreachable at startup, the bot logs a warning and runs
+  in memory. Failed writes are logged and don't stop the bot.
+
+Without `DATABASE_URL` it behaves as before: everything in memory.
+
 ## Docker
 
 ```sh
@@ -63,7 +81,8 @@ docker run -d --name spacemolt --restart unless-stopped \
   --env-file .env spacemolt
 ```
 
-The container is stateless: no volume is needed. `docker stop` shuts it down
+The container is stateless: no volume is needed. Pass `DATABASE_URL` and
+`DATABASE_URL_UNPOOLED` to persist state in Neon. `docker stop` shuts it down
 cleanly. Run only one instance per game account.
 
 Images are published to `ghcr.io/dannylongeuay/spacemolt` by

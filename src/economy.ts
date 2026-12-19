@@ -1,5 +1,5 @@
 import type { Account } from "@spacemolt/lib";
-import type { Memory, PoiInfo } from "./memory.ts";
+import { filterKey, type Memory, type PoiInfo } from "./memory.ts";
 import type { Perf } from "./perf.ts";
 import type { Catalog } from "./trade.ts";
 
@@ -72,8 +72,9 @@ export class Economy {
 				.filter((d) => d.remaining === -1 || (d.remaining ?? 0) > 0)
 				.map((d) => d.item_id),
 		);
-		const weights: [string, number][] = poi.yields
-			? Object.entries(poi.yields)
+		const mix = this.mixFor(poi, filters);
+		const weights: [string, number][] = mix
+			? Object.entries(mix)
 			: (poi.deposits ?? []).map((d) => [d.item_id, d.richness ?? 50]);
 		let units = 0;
 		let value = 0;
@@ -84,6 +85,26 @@ export class Economy {
 			value += w * this.price(id);
 		}
 		return units > 0 ? value / units : 0;
+	}
+
+	/**
+	 * The learned ore mix to use for these filters: the one mined with exactly
+	 * these filters, else the unfiltered one, else the largest. (Filtered ores
+	 * are dropped by the caller; the rest keep their proportions.)
+	 */
+	private mixFor(
+		poi: PoiInfo,
+		filters: Set<string>,
+	): Record<string, number> | undefined {
+		const mixes = poi.yields;
+		if (!mixes) return undefined;
+		const total = (m: Record<string, number>) =>
+			Object.values(m).reduce((a, b) => a + b, 0);
+		return (
+			mixes[filterKey(filters)] ??
+			mixes[""] ??
+			Object.values(mixes).sort((a, b) => total(b) - total(a))[0]
+		);
 	}
 
 	overheadSecs(poi: PoiInfo): number {

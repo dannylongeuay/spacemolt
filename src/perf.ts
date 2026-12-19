@@ -21,12 +21,24 @@ export class Perf {
 	/** Mining power -> seconds per unit (smoothed). */
 	private readonly spu = new Map<number, number>();
 
+	/** @param save persists an updated measurement (optional). */
+	constructor(
+		private readonly save?: (power: number, secsPerUnit: number) => void,
+	) {}
+
+	/** Restore measurements from a previous run. */
+	load(spu: Map<number, number>): void {
+		for (const [power, s] of spu) this.spu.set(power, s);
+	}
+
 	/** Call when a mining run ends. */
 	mineEnd(units: number, secs: number, power: number): void {
 		if (units < MIN_UNITS || power <= 0) return;
 		const x = secs / units;
 		const prev = this.spu.get(power);
-		this.spu.set(power, prev === undefined ? x : prev + SMOOTHING * (x - prev));
+		const next = prev === undefined ? x : prev + SMOOTHING * (x - prev);
+		this.spu.set(power, next);
+		this.save?.(power, next);
 	}
 
 	secsPerUnit(power: number): number {

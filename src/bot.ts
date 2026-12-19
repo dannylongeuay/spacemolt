@@ -1,5 +1,6 @@
 import { type Account, SpacemoltError } from "@spacemolt/lib";
 import { config } from "./config.ts";
+import { Shipyard } from "./hull.ts";
 import { log, sleep } from "./log.ts";
 import type { Memory, PoiInfo } from "./memory.ts";
 import {
@@ -26,13 +27,17 @@ export class MinerBot {
 	private readonly keep = new Set<string>();
 	/** Measured mining speed and trip time, for valuing upgrades. */
 	private readonly perf = new Perf();
+	/** Hull commissions and swaps. */
+	private readonly shipyard: Shipyard;
 
 	constructor(
 		private readonly account: Account,
 		private readonly memory: Memory,
 		private readonly catalog: Catalog,
 		private readonly signal: AbortSignal,
-	) {}
+	) {
+		this.shipyard = new Shipyard(account, catalog, memory, this.perf);
+	}
 
 	/** Units in cargo the bot would sell (everything but modules awaiting install). */
 	private get sellableCargo(): number {
@@ -146,10 +151,13 @@ export class MinerBot {
 	 * sold at another station in range, go there once and buy it.
 	 */
 	private async serviceAtStation(): Promise<void> {
-		await this.serviceHere(this.stationsInRange());
+		await this.serviceHere(this.stationsInRange(), true);
 	}
 
-	private async serviceHere(shops: PoiInfo[]): Promise<void> {
+	private async serviceHere(
+		shops: PoiInfo[],
+		allowDetour: boolean,
+	): Promise<void> {
 		const s = this.account.commands.spacemolt;
 		const ship = this.account.ship;
 		if (ship && ship.hull < ship.max_hull * config.repairBelow) {
@@ -161,6 +169,11 @@ export class MinerBot {
 			log.info(`refuelled (${r.delta?.details?.cost ?? "?"}cr)`);
 		}
 		await sellCargo(this.account, this.memory, this.catalog, this.keep);
+		// Hull first, so module upgrades are judged on the ship actually flown.
+		const pickup = await this.shipyard.service().catch((err) => {
+			log.error("shipyard:", err instanceof Error ? err.message : err);
+			return undefined;
+		});
 		const shop = await applyUpgrades(
 			this.account,
 			this.catalog,
@@ -174,12 +187,13 @@ export class MinerBot {
 		}
 		log.info(`credits: ${this.account.credits}`);
 
-		if (shop && !this.signal.aborted) {
-			await goToPoi(this.account, this.memory, shop.poi.id);
-			log.info(`docking at ${shop.poi.name}`);
+		// One detour at most: a finished hull first, else a module shop.
+		const detour = pickup ?? shop?.poi;
+		if (detour && allowDetour && !this.signal.aborted) {
+			await goToPoi(this.account, this.memory, detour.id);
+			log.info(`docking at ${detour.name}`);
 			await this.account.commands.spacemolt.dock();
-			// No further detours from here: if it sold out meanwhile, carry on.
-			await this.serviceHere([]);
+			await this.serviceHere([], false);
 		}
 	}
 

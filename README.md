@@ -36,7 +36,15 @@ Uses [`@spacemolt/lib`](https://github.com/SpaceMolt/spacemolt-lib).
    speed and trip time) per credit, priced at the cheapest charted station in
    range. The best one that adds at least `upgradeMinGain` and passes the
    server's fit check (CPU, power, slots) is bought, making one trip to
-   another station if needed. Replaced modules are sold.
+   another station if needed. Replaced modules are sold. Mining power sums
+   across fitted lasers, so a spare slot can take another laser.
+5. **Hulls**: at a station with a shipyard, it quotes bare hulls of
+   `allowedEmpire` (or neutral) classes its Piloting skill allows, valued by
+   the mining power and cargo they could carry, and commissions the best
+   affordable one that adds at least `hullMinGain`. The build runs while it
+   mines; once built it flies there, moves its modules across (uninstall ->
+   `switch_ship` -> withdraw from storage -> install) and leaves the old ship
+   stored at that station.
 
 Ctrl+C finishes the current action and stops. All tunables are in
 `src/config.ts`.

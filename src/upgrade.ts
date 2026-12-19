@@ -5,13 +5,13 @@ import type { PoiInfo } from "./memory.ts";
 import type { Perf } from "./perf.ts";
 import type { Catalog } from "./trade.ts";
 
-interface FittedModule {
+export interface FittedModule {
 	module_id: string;
 	type_id: string;
 	slot?: string;
 }
 
-interface ModuleStats {
+export interface ModuleStats {
 	id: string;
 	name: string;
 	slot?: string;
@@ -31,7 +31,7 @@ interface ModuleStats {
  * ammo-fed drills, and modules with special restrictions (strip miners skip
  * non-common ore, the crystal probe only helps crystals, deep core rigs).
  */
-function usable(m: ModuleStats | undefined): m is ModuleStats {
+export function usable(m: ModuleStats | undefined): m is ModuleStats {
 	if (!m?.slot || m.ammo_type || m.special || m.quest_item) return false;
 	if ((m.mining_power ?? 0) > 0) return m.type === "mining";
 	return (m.cargo_bonus ?? 0) > 0;
@@ -74,24 +74,22 @@ function logChanged(msg: string): void {
 	log.info(msg);
 }
 
-const fitted = (account: Account): FittedModule[] =>
+export const fitted = (account: Account): FittedModule[] =>
 	(account.state.modules ?? []) as FittedModule[];
 
-const stats = (catalog: Catalog, id: string): ModuleStats | undefined =>
+export const stats = (catalog: Catalog, id: string): ModuleStats | undefined =>
 	catalog.item(id) as ModuleStats | undefined;
 
 /**
- * Mining power of the current fit: the strongest fitted laser the bot can
- * actually use (0 when none, e.g. only an ammo-fed drill is fitted).
+ * Mining power of the current fit: the sum over fitted mining modules the bot
+ * can actually use (beam power sums across modules, per the miner guide).
+ * 0 when there are none, e.g. only an ammo-fed drill is fitted.
  */
 export function miningPower(account: Account, catalog: Catalog): number {
-	return Math.max(
-		0,
-		...fitted(account).map((m) => {
-			const st = stats(catalog, m.type_id);
-			return usable(st) ? (st.mining_power ?? 0) : 0;
-		}),
-	);
+	return fitted(account).reduce((sum, m) => {
+		const st = stats(catalog, m.type_id);
+		return sum + (usable(st) ? (st.mining_power ?? 0) : 0);
+	}, 0);
 }
 
 /** Lowest ask per item at a station (the docked one when baseId is omitted). */
@@ -149,20 +147,16 @@ function upgradeOptions(
 			return slot === "utility";
 		}).length;
 
-	// The mining module to swap out: an unusable one first, else the strongest.
+	// The mining module to swap out: an unusable one (power 0) first, else the
+	// weakest.
 	const minePower = (m: FittedModule) => {
 		const st = stats(catalog, m.type_id);
-		return usable(st) ? (st.mining_power ?? 0) : -1;
+		return usable(st) ? (st.mining_power ?? 0) : 0;
 	};
-	const bestLaser = mods
+	const weakestLaser = mods
 		.filter((m) => (stats(catalog, m.type_id)?.mining_power ?? 0) > 0)
-		.sort((a, b) =>
-			minePower(a) < 0
-				? -1
-				: minePower(b) < 0
-					? 1
-					: minePower(b) - minePower(a),
-		)[0];
+		.sort((a, b) => minePower(a) - minePower(b))[0];
+	const weakPower = weakestLaser ? minePower(weakestLaser) : 0;
 	const expanders = mods
 		.filter((m) => (stats(catalog, m.type_id)?.cargo_bonus ?? 0) > 0)
 		.sort(
@@ -180,12 +174,16 @@ function upgradeOptions(
 		const mp = item.mining_power ?? 0;
 		const cb = item.cargo_bonus ?? 0;
 
-		// Lasers: swap the fitted one for a stronger one (power isn't assumed to stack).
-		if (mp > power) {
-			if (bestLaser)
-				out.push({ install: item, replace: bestLaser, gain: gain(cargo, mp) });
-			else if (freeUtility > 0)
-				out.push({ install: item, gain: gain(cargo, mp) });
+		// Lasers: add one in a free slot (power sums), or swap out the weakest.
+		if (mp > 0) {
+			if (freeUtility > 0)
+				out.push({ install: item, gain: gain(cargo, power + mp) });
+			if (weakestLaser && mp > weakPower)
+				out.push({
+					install: item,
+					replace: weakestLaser,
+					gain: gain(cargo, power - weakPower + mp),
+				});
 		}
 
 		// Expanders: fill a free slot, or swap out the smallest fitted one.
@@ -305,7 +303,16 @@ export async function applyUpgrades(
 			failed.add(c.install.id); // won't fit this hull; stop considering it
 		}
 		if (!choice) {
-			const next = priced.find((c) => !failed.has(c.install.id));
+			// Only name a target worth saving for: one that would actually fit.
+			let next: Candidate | undefined;
+			for (const c of priced) {
+				if (failed.has(c.install.id)) continue;
+				if (await fits(account, c)) {
+					next = c;
+					break;
+				}
+				failed.add(c.install.id);
+			}
 			if (next)
 				logChanged(
 					`next upgrade: ${describe(next)} (have ${credits}cr, reserve ${config.creditReserve}cr)`,

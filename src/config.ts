@@ -39,4 +39,11 @@ export const config = {
 	 * than this fraction of throughput.
 	 */
 	upgradeMinGain: 0.05,
+	/**
+	 * Commission a bigger hull (bare, the bot moves its modules over) at a
+	 * station with a shipyard when it adds at least this fraction of
+	 * throughput. Hulls are limited to `allowedEmpire` or neutral classes the
+	 * pilot's Piloting skill allows.
+	 */
+	hullMinGain: 0.25,
 };

@@ -1,0 +1,41 @@
+# Dependencies / build outputs
+node_modules/
+dist/
+
+# Runtime data and secrets
+data/
+.env
+.env.*
+!.env.example
+
+# Development
+.DS_Store
+*.log
+.vscode/
+.idea/
+
+# Git
+.git/
+.gitignore
+
+# Nix
+flake.nix
+flake.lock
+.envrc
+.direnv/
+
+# Claude
+.claude/
+
+# Documentation
+README.md
+LICENSE
+
+# CI/CD
+.github/
+.releaserc.json
+
+# Docker
+Dockerfile
+docker-compose.yml
+.dockerignore

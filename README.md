@@ -34,3 +34,21 @@ Uses [`@spacemolt/lib`](https://github.com/SpaceMolt/spacemolt-lib).
 
 Ctrl+C finishes the current action and stops. All tunables are in
 `src/config.ts`.
+
+## Docker
+
+```sh
+docker build -t spacemolt .
+docker run -d --name spacemolt --restart unless-stopped \
+  --env-file .env -v spacemolt-data:/app/data spacemolt
+```
+
+The `/app/data` volume keeps the bot's memory across restarts. `docker stop`
+shuts it down cleanly.
+
+Images are published to `ghcr.io/dannylongeuay/spacemolt` by
+`.github/workflows/release-and-publish.yml`. On each push to `main`,
+semantic-release cuts a version from
+[conventional commits](https://www.conventionalcommits.org/) (`feat:` → minor,
+`fix:` → patch). When it publishes a release, the image is built for amd64 and
+arm64 and tagged `latest`, `X.Y.Z`, `X.Y` and `main-<sha>`.

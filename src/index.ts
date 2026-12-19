@@ -25,12 +25,18 @@ const memory = new Memory();
 // Ctrl+C: finish the current action, then stop cleanly.
 const abort = new AbortController();
 let stopping = false;
-process.on("SIGINT", () => {
+// SIGTERM is what `docker stop` sends.
+const stop = () => {
 	if (stopping) process.exit(130);
 	stopping = true;
 	log.info("stopping after the current action (Ctrl+C again to force)");
 	abort.abort();
-});
+	// Jumps can take over a minute; in-flight actions complete server-side
+	// anyway, so don't outlast `docker stop`'s grace period.
+	setTimeout(() => process.exit(0), 10_000).unref();
+};
+process.on("SIGINT", stop);
+process.on("SIGTERM", stop);
 
 await new MinerBot(account, memory, catalog, abort.signal).run();
 client.closeAll();

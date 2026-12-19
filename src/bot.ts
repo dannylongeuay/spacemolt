@@ -392,6 +392,19 @@ export class MinerBot {
 			try {
 				await this.step();
 			} catch (err) {
+				// E.g. after a restart mid-travel: wait for arrival instead of
+				// retrying every errorBackoffMs.
+				const transit =
+					err instanceof Error
+						? /mid-travel[^~]*~(\d+)\s*s/i.exec(err.message)
+						: null;
+				if (transit) {
+					const secs = Number(transit[1]) + 5;
+					const code = err instanceof SpacemoltError ? ` [${err.code}]` : "";
+					log.info(`ship is in transit${code}; waiting ${secs}s for arrival`);
+					await sleep(secs * 1000, this.signal);
+					continue;
+				}
 				log.error(err instanceof Error ? err.message : err);
 				await sleep(config.errorBackoffMs, this.signal);
 			}

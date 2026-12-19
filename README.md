@@ -17,12 +17,58 @@ Without direnv: `nix develop`.
 
 Uses [`@spacemolt/lib`](https://github.com/SpaceMolt/spacemolt-lib).
 
+## Players
+
+`bun start` plays every account your key owns that has a profile in
+`src/players.ts`, all at once; log lines are tagged with the player's name.
+A profile sets the role (`miner` or `missions`), starting empire, home system
+and range (`maxJumps`). Goal: one player per starting empire.
+
+| Player | Empire   | Role    |
+| ------ | -------- | ------- |
+| Dean   | Nebula   | miner   |
+| Solo   | Solarian | missions |
+
+### Bootstrap
+
+A new player has little money, so every player whose role isn't mining starts
+by **bootstrapping**: it runs the mining bot (below), including mining
+contracts, until it holds `bootstrapCredits` (5,000 by default, per profile
+via `bootstrapCredits`). Then it turns to its role. If its credits later fall
+below `rebootstrapBelow` (40%) of that, it bootstraps again.
+
+To add one: add its profile, then register it with a code from
+https://spacemolt.com/dashboard:
+
+```sh
+bun run register <username> <empire> <registration_code>
+```
+
+## Mission runner
+
+Keeps its 5 mission slots full of contracts that point the same way:
+
+1. **Dock** at a station: repair and refuel, then **turn in** every mission
+   whose objectives are met (and accept the next one in a storyline chain).
+2. **Read the board** (at most every `boardRefreshMs` per station) and accept
+   the best doable missions: deliveries and visits to policed systems within
+   `maxJumps`, paying at least `missionMinCredits`, with time to get there
+   (`missionTicksPerJump`). Ranked by credits per jump, with a bonus for
+   destinations already on the route. Mining, combat, smuggling, salvage,
+   community, rescue and market (buy/sell order) jobs are skipped for now.
+   Cargo no active mission needs is sold.
+3. **Stock up**: goods a delivery needs and does not provide are bought here,
+   if they cost less than the reward; otherwise the mission is abandoned.
+4. **Fly** to the nearest unfinished objective and dock there. With nothing
+   doable, it checks the next known station's board in range, else charts the
+   nearest uncharted policed system in range, else waits.
+
 ## Mining/trading bot
 
-`bun start` runs an autonomous loop for the first account your key owns:
+For a `miner` profile:
 
-1. **Find ore**: picks the known asteroid belt within `maxJumps` of
-   `homeSystem` (only in `allowedEmpire`, policed, space) with the best
+1. **Find ore**: picks the known asteroid belt within `maxJumps` of its home
+   system (only in its empire's policed space) with the best
    expected credits per hour: measured mining speed and the belt's round trip
    to a station, times the value of the ore mix actually mined there (priced
    at the latest market asks, minus ores the fitted filters reject). It
@@ -30,6 +76,12 @@ Uses [`@spacemolt/lib`](https://github.com/SpaceMolt/spacemolt-lib).
    is only visible on arrival. What it learns is persisted when a database is
    configured (see [State](#state)); otherwise it re-charts after a restart.
 2. **Mine** until the hold is full or the deposit gives out.
+   **Mining contracts**: at each dock it turns in finished ones, then takes
+   board missions to mine ores seen at belts in range (they count ore as it
+   is mined, so it is still sold). While one is open, its ore is valued at
+   the market price plus the reward per unit still owed, so the bot prefers
+   belts that yield it. A contract the station won't take is flown back to
+   the station that issued it.
 3. **Dock** at the nearest station: repair, refuel, then **sell**. It sells
    instantly when a bid is fair (≥ `fairBidRatio` of the lowest ask); the rest
    is listed as a sell order, undercutting the lowest ask.
@@ -43,8 +95,8 @@ Uses [`@spacemolt/lib`](https://github.com/SpaceMolt/spacemolt-lib).
    server's fit check (CPU, power, slots) is bought, making one trip to
    another station if needed. Replaced modules are sold. Mining power sums
    across fitted lasers, so a spare slot can take another laser.
-5. **Hulls**: at a station with a shipyard, it quotes bare hulls of
-   `allowedEmpire` (or neutral) classes its Piloting skill allows, valued by
+5. **Hulls**: at a station with a shipyard, it quotes bare hulls of its
+   empire (or neutral) classes its Piloting skill allows, valued by
    the credits per hour they would earn with the mining power and cargo they
    could carry, and commissions the best affordable one that adds at least
    `hullMinGain` and pays back within `maxPaybackHours`. The build runs while
@@ -52,8 +104,8 @@ Uses [`@spacemolt/lib`](https://github.com/SpaceMolt/spacemolt-lib).
    `switch_ship` -> withdraw from storage -> install) and leaves the old ship
    stored at that station.
 
-Ctrl+C finishes the current action and stops. All tunables are in
-`src/config.ts`.
+Ctrl+C finishes the current action and stops. Shared tunables are in
+`src/config.ts`; per-player settings in `src/players.ts`.
 
 ## State
 
@@ -83,7 +135,7 @@ docker run -d --name spacemolt --restart unless-stopped \
 
 The container is stateless: no volume is needed. Pass `DATABASE_URL` and
 `DATABASE_URL_UNPOOLED` to persist state in Neon. `docker stop` shuts it down
-cleanly. Run only one instance per game account.
+cleanly. Run only one instance per key: it plays every profiled account.
 
 Images are published to `ghcr.io/dannylongeuay/spacemolt` by
 `.github/workflows/release-and-publish.yml`. On each push to `main`,

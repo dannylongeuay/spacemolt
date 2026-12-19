@@ -1,11 +1,6 @@
 /** Tunables for the mining/trading bot. */
 export const config = {
-	/** Home system: the range is measured from here, and it is the fallback for docking. */
-	homeSystem: "haven",
-	/** Operate in systems at most this many jumps from home... */
-	maxJumps: 2,
-	/** ...and only in systems owned (policed) by this empire. */
-	allowedEmpire: "nebula",
+	// Home system, empire and range are per player: see src/players.ts.
 
 	/** Credits never spent on upgrades. Fuel and repairs may still dip into it. */
 	creditReserve: 200,
@@ -47,8 +42,26 @@ export const config = {
 	/**
 	 * Commission a bigger hull (bare, the bot moves its modules over) at a
 	 * station with a shipyard when it adds at least this fraction of
-	 * throughput. Hulls are limited to `allowedEmpire` or neutral classes the
+	 * throughput. Hulls are limited to the player's empire or neutral classes the
 	 * pilot's Piloting skill allows.
 	 */
 	hullMinGain: 0.25,
+
+	/**
+	 * Bootstrap: players whose role is not mining mine (and take mining
+	 * contracts) until they hold this many credits...
+	 */
+	bootstrapCredits: 5000,
+	/** ...and go back to it if credits fall below this fraction of that. */
+	rebootstrapBelow: 0.4,
+
+	/** Re-read a station's mission board at most this often. */
+	boardRefreshMs: 10 * 60 * 1000,
+	/** Mission runner: skip missions paying less than this many credits. */
+	missionMinCredits: 200,
+	/**
+	 * Mission runner: skip missions with fewer than this many ticks left per
+	 * jump to their farthest destination.
+	 */
+	missionTicksPerJump: 30,
 };

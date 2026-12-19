@@ -1,0 +1,172 @@
+import type { Account } from "@spacemolt/lib";
+import { config } from "./config.ts";
+import { log } from "./log.ts";
+import type { Memory, PoiInfo } from "./memory.ts";
+
+type Commands = Account["commands"]["spacemolt"];
+type Offer = NonNullable<
+	Awaited<ReturnType<Commands["get_missions"]>>["structuredContent"]
+>["missions"][number];
+interface Active {
+	mission_id: string;
+	template_id?: string;
+	title: string;
+	type: string;
+	percent_complete: number;
+	issuing_base_id?: string;
+	rewards: { credits: number };
+	objectives?: {
+		completed: boolean;
+		current: number;
+		required: number;
+		item_id?: string;
+		type: string;
+	}[];
+}
+
+/** A mining contract: every objective is "mine N units of an ore". */
+export const isMining = (type: string) => /mining|(^|_)mine(_|$)/i.test(type);
+
+/**
+ * Mining contracts for a miner: at each dock, turns in finished ones and
+ * accepts new ones for ores it can mine in range. Progress counts ore as it
+ * is mined, so the ore can still be sold. While a contract is open, its ore
+ * is worth its reward per unit on top of the market price (see `bonus`), so
+ * the miner prefers belts that yield it.
+ */
+export class MiningContracts {
+	private active: Active[] = [];
+	private maxMissions = 5;
+	/** When each station's board was last read, by base id. */
+	private readonly boardReadAt = new Map<string, number>();
+	/** Contracts (template or mission ids) given up on. */
+	private readonly skip = new Set<string>();
+
+	constructor(
+		private readonly account: Account,
+		private readonly memory: Memory,
+		/** Ores seen at belts in range. */
+		private readonly minableOres: () => Set<string>,
+	) {}
+
+	private get s(): Commands {
+		return this.account.commands.spacemolt;
+	}
+
+	/** Extra credits per unit of an ore that open contracts still need. */
+	bonus(itemId: string): number {
+		let extra = 0;
+		for (const m of this.active) {
+			if (!isMining(m.type)) continue;
+			const open = (m.objectives ?? []).filter((o) => !o.completed);
+			const left = open.reduce((n, o) => n + (o.required - o.current), 0);
+			if (left > 0 && open.some((o) => o.item_id === itemId))
+				extra += m.rewards.credits / left;
+		}
+		return extra;
+	}
+
+	private async refresh(): Promise<void> {
+		const sc = (await this.s.get_active_missions()).structuredContent as
+			| { missions?: { active: Active[]; max_missions: number } }
+			| undefined;
+		this.active = sc?.missions?.active ?? [];
+		this.maxMissions = sc?.missions?.max_missions ?? 5;
+	}
+
+	/**
+	 * Turn in, then take new contracts. Assumes docked. Returns a station to
+	 * fly to when a finished contract must be handed in where it was issued.
+	 */
+	async service(): Promise<PoiInfo | undefined> {
+		await this.refresh();
+		const detour = await this.turnIn();
+		await this.take();
+		return detour;
+	}
+
+	private async turnIn(): Promise<PoiInfo | undefined> {
+		let detour: PoiInfo | undefined;
+		let done = false;
+		for (const m of this.active) {
+			if (!isMining(m.type)) continue;
+			const ready =
+				m.percent_complete >= 100 ||
+				(m.objectives ?? []).every((o) => o.completed);
+			if (!ready) continue;
+			try {
+				const r = (await this.s.complete_mission({ id: m.mission_id })).delta
+					?.details;
+				done = true;
+				log.info(
+					`contract "${m.title}" done: +${r?.credits_earned ?? 0}cr (credits ${this.account.credits})`,
+				);
+			} catch (err) {
+				log.info(
+					`contract "${m.title}" not handed in: ${err instanceof Error ? err.message : err}`,
+				);
+				// Probably has to be handed in where it was issued.
+				const issuer = m.issuing_base_id
+					? this.memory.pois().find((p) => p.baseId === m.issuing_base_id)
+					: undefined;
+				if (issuer && issuer.baseId !== this.account.location?.docked_at)
+					detour ??= issuer;
+			}
+		}
+		if (done) await this.refresh();
+		return detour;
+	}
+
+	private async take(): Promise<void> {
+		const baseId = this.account.location?.docked_at;
+		if (!baseId) return;
+		const free = this.maxMissions - this.active.length;
+		if (free <= 0) return;
+		if (
+			Date.now() - (this.boardReadAt.get(baseId) ?? 0) <
+			config.boardRefreshMs
+		)
+			return;
+		this.boardReadAt.set(baseId, Date.now());
+
+		let offers: Offer[];
+		try {
+			offers = (await this.s.get_missions()).structuredContent?.missions ?? [];
+		} catch {
+			return; // No mission board here.
+		}
+		const ores = this.minableOres();
+		const fits = (o: Offer) => {
+			if (this.skip.has(o.template_id ?? o.mission_id)) return false;
+			if (!isMining(o.type) || o.community || o.cargo_liability) return false;
+			if (o.required_modules?.length) return false;
+			if (o.rewards.credits < config.missionMinCredits) return false;
+			const objs = o.objectives ?? [];
+			return (
+				objs.length > 0 && objs.every((x) => x.item_id && ores.has(x.item_id))
+			);
+		};
+		const picks = offers
+			.filter(fits)
+			.sort((a, b) => b.rewards.credits - a.rewards.credits)
+			.slice(0, free);
+		for (const o of picks) {
+			const id = o.template_id ?? o.mission_id;
+			try {
+				await this.s.accept_mission({ template_id: id });
+				const what = (o.objectives ?? [])
+					.map((x) => `${x.quantity ?? "?"} ${x.item_id}`)
+					.join(", ");
+				log.info(
+					`took contract "${o.title}": mine ${what} for ${o.rewards.credits}cr (${o.expires_in_ticks} ticks)`,
+				);
+			} catch (err) {
+				this.skip.add(id);
+				log.info(
+					`could not take "${o.title}": ${err instanceof Error ? err.message : err}`,
+				);
+			}
+		}
+		if (picks.length) await this.refresh();
+	}
+}

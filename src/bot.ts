@@ -1,5 +1,6 @@
 import { type Account, SpacemoltError } from "@spacemolt/lib";
 import { config } from "./config.ts";
+import { MiningContracts } from "./contracts.ts";
 import { Economy } from "./economy.ts";
 import { Shipyard } from "./hull.ts";
 import { log, sleep } from "./log.ts";
@@ -12,6 +13,7 @@ import {
 	observeDeposits,
 } from "./nav.ts";
 import { Perf } from "./perf.ts";
+import type { Profile } from "./players.ts";
 import { type Catalog, recordMarketPrices, sellCargo } from "./trade.ts";
 import { applyUpgrades, miningPower } from "./upgrade.ts";
 
@@ -32,9 +34,14 @@ export class MinerBot {
 	private readonly economy: Economy;
 	/** Hull commissions and swaps. */
 	private readonly shipyard: Shipyard;
+	/** Home system (from the profile, else where the ship started). */
+	private readonly home: string;
+	/** Mining contracts taken from mission boards. */
+	private readonly contracts: MiningContracts;
 
 	constructor(
 		private readonly account: Account,
+		private readonly profile: Profile,
 		private readonly memory: Memory,
 		private readonly catalog: Catalog,
 		private readonly signal: AbortSignal,
@@ -51,8 +58,19 @@ export class MinerBot {
 			this.perf,
 			() => this.knownBelts(),
 			(poi) => this.hopsToSell(poi),
+			(id) => this.contracts.bonus(id),
 		);
-		this.shipyard = new Shipyard(account, catalog, memory, this.economy);
+		this.contracts = new MiningContracts(account, memory, () =>
+			this.minableOres(),
+		);
+		this.shipyard = new Shipyard(
+			account,
+			catalog,
+			memory,
+			this.economy,
+			profile.empire,
+		);
+		this.home = profile.homeSystem ?? account.location?.system_id ?? "unknown";
 	}
 
 	/** Units in cargo the bot would sell (everything but modules awaiting install). */
@@ -62,9 +80,15 @@ export class MinerBot {
 			.reduce((n, c) => n + c.quantity, 0);
 	}
 
+	/**
+	 * The server refused to mine more (cargo_full): the next unit may not fit
+	 * even with a little space left. Cleared once cargo is sold.
+	 */
+	private holdFull = false;
+
 	private get cargoFull(): boolean {
 		const s = this.account.ship;
-		return !!s && s.cargo_used >= s.cargo_capacity;
+		return this.holdFull || (!!s && s.cargo_used >= s.cargo_capacity);
 	}
 
 	/** Jump distances from `start` over charted connections, up to `limit`. */
@@ -89,18 +113,18 @@ export class MinerBot {
 
 	/** Systems within range of home (charted or not), excluding other empires. */
 	private inRange(): Map<string, number> {
-		const range = this.distances(config.homeSystem, config.maxJumps);
+		const range = this.distances(this.home, this.profile.maxJumps);
 		for (const id of range.keys()) {
 			const empire = this.memory.empire(id) ?? this.memory.system(id)?.empire;
-			if (empire !== undefined && empire !== config.allowedEmpire)
+			if (empire !== undefined && empire !== this.profile.empire)
 				range.delete(id);
 		}
 		return range;
 	}
 
 	private hops(systemId: string): number {
-		const here = this.account.location?.system_id ?? config.homeSystem;
-		return this.distances(here).get(systemId) ?? config.maxJumps * 2;
+		const here = this.account.location?.system_id ?? this.home;
+		return this.distances(here).get(systemId) ?? this.profile.maxJumps * 2;
 	}
 
 	/** Minable belts in range. */
@@ -109,6 +133,17 @@ export class MinerBot {
 		return this.memory
 			.pois()
 			.filter((p) => MINABLE_TYPES.has(p.type) && range.has(p.systemId));
+	}
+
+	/** Ores seen (deposits or mined) at belts in range. */
+	private minableOres(): Set<string> {
+		const ores = new Set<string>();
+		for (const p of this.beltsInRange()) {
+			for (const d of p.deposits ?? []) ores.add(d.item_id);
+			for (const mix of Object.values(p.yields ?? {}))
+				for (const id of Object.keys(mix)) ores.add(id);
+		}
+		return ores;
 	}
 
 	/** Belts in range whose deposits were seen recently. */
@@ -122,9 +157,7 @@ export class MinerBot {
 	/** Jumps from a belt to where the bot sells: its own system, else home. */
 	private hopsToSell(poi: PoiInfo): number {
 		if (this.memory.stationsIn(poi.systemId).length) return 0;
-		return (
-			this.distances(poi.systemId).get(config.homeSystem) ?? config.maxJumps
-		);
+		return this.distances(poi.systemId).get(this.home) ?? this.profile.maxJumps;
 	}
 
 	private chooseTarget(): Target {
@@ -137,7 +170,7 @@ export class MinerBot {
 			this.account,
 			miningPower(this.account, this.catalog),
 		);
-		const best = this.economy.best(fit);
+		const best = this.economy.best(fit, true);
 		if (best.poi) return { kind: "mine", poi: best.poi };
 
 		// 2. Unvisited or stale belts, nearest first.
@@ -191,7 +224,13 @@ export class MinerBot {
 			log.info(`refuelled (${r.delta?.details?.cost ?? "?"}cr)`);
 		}
 		await recordMarketPrices(this.account, this.memory);
+		// Contracts count ore as it is mined, so turn in before selling.
+		const handIn = await this.contracts.service().catch((err) => {
+			log.error("contracts:", err instanceof Error ? err.message : err);
+			return undefined;
+		});
 		await sellCargo(this.account, this.memory, this.catalog, this.keep);
+		this.holdFull = false;
 		// Hull first, so module upgrades are judged on the ship actually flown.
 		const pickup = await this.shipyard.service().catch((err) => {
 			log.error("shipyard:", err instanceof Error ? err.message : err);
@@ -210,8 +249,9 @@ export class MinerBot {
 		}
 		log.info(`credits: ${this.account.credits}`);
 
-		// One detour at most: a finished hull first, else a module shop.
-		const detour = pickup ?? shop?.poi;
+		// One detour at most: a contract to hand in, a finished hull, else a
+		// module shop.
+		const detour = handIn ?? pickup ?? shop?.poi;
 		if (detour && allowDetour && !this.signal.aborted) {
 			await goToPoi(this.account, this.memory, detour.id);
 			log.info(`docking at ${detour.name}`);
@@ -253,7 +293,8 @@ export class MinerBot {
 					err instanceof SpacemoltError &&
 					["depleted", "deposit_too_sparse", "cargo_full"].includes(err.code)
 				) {
-					if (err.code !== "cargo_full" && poiId) {
+					if (err.code === "cargo_full") this.holdFull = true;
+					else if (poiId) {
 						this.memory.markExhausted(poiId);
 						exhausted = true;
 					}
@@ -303,7 +344,8 @@ export class MinerBot {
 		);
 	}
 
-	private async step(): Promise<void> {
+	/** One decision: sell, re-fit, mine, explore or wait. */
+	async step(): Promise<void> {
 		const loc = this.account.location;
 		if (loc?.system_id && !this.memory.system(loc.system_id))
 			await chartCurrentSystem(this.account, this.memory);
@@ -317,7 +359,7 @@ export class MinerBot {
 			needsService ||
 			(loc?.docked_at && this.sellableCargo > 0)
 		) {
-			await dockAtNearestStation(this.account, this.memory, config.homeSystem);
+			await dockAtNearestStation(this.account, this.memory, this.home);
 			await this.serviceAtStation();
 			if (this.cargoFull) {
 				log.warn("cargo still full after selling; waiting");
@@ -331,11 +373,7 @@ export class MinerBot {
 			await this.account.commands.spacemolt.get_ship({}).catch(() => {});
 			if (miningPower(this.account, this.catalog) === 0) {
 				log.warn("no usable mining module fitted; docking to re-fit");
-				await dockAtNearestStation(
-					this.account,
-					this.memory,
-					config.homeSystem,
-				);
+				await dockAtNearestStation(this.account, this.memory, this.home);
 				await this.serviceAtStation();
 				if (miningPower(this.account, this.catalog) === 0) {
 					log.warn("still no usable mining module; waiting");
@@ -361,11 +399,7 @@ export class MinerBot {
 				}
 				// Partially filled hold and nothing left here: sell what we have.
 				if (this.sellableCargo > 0 && this.chooseTarget().kind !== "mine") {
-					await dockAtNearestStation(
-						this.account,
-						this.memory,
-						config.homeSystem,
-					);
+					await dockAtNearestStation(this.account, this.memory, this.home);
 					await this.serviceAtStation();
 				}
 				return;
@@ -380,9 +414,9 @@ export class MinerBot {
 					).structuredContent as { system?: { empire?: string } } | undefined;
 					const empire = sc?.system?.empire ?? "";
 					this.memory.recordEmpire(target.systemId, empire);
-					if (empire !== config.allowedEmpire) {
+					if (empire !== this.profile.empire) {
 						log.info(
-							`skipping ${target.systemId}: not ${config.allowedEmpire} space (${empire || "unclaimed"})`,
+							`skipping ${target.systemId}: not ${this.profile.empire} space (${empire || "unclaimed"})`,
 						);
 						return;
 					}
@@ -393,42 +427,10 @@ export class MinerBot {
 			}
 			case "idle":
 				log.info("no minable ore known; docking and waiting");
-				await dockAtNearestStation(
-					this.account,
-					this.memory,
-					config.homeSystem,
-				);
+				await dockAtNearestStation(this.account, this.memory, this.home);
 				if (this.sellableCargo > 0) await this.serviceAtStation();
 				await sleep(config.idleWaitMs, this.signal);
 				return;
 		}
-	}
-
-	async run(): Promise<void> {
-		log.info(
-			`bot started: ${this.account.player?.username ?? "?"}, credits ${this.account.credits}`,
-		);
-		while (!this.signal.aborted) {
-			try {
-				await this.step();
-			} catch (err) {
-				// E.g. after a restart mid-travel: wait for arrival instead of
-				// retrying every errorBackoffMs.
-				const transit =
-					err instanceof Error
-						? /mid-travel[^~]*~(\d+)\s*s/i.exec(err.message)
-						: null;
-				if (transit) {
-					const secs = Number(transit[1]) + 5;
-					const code = err instanceof SpacemoltError ? ` [${err.code}]` : "";
-					log.info(`ship is in transit${code}; waiting ${secs}s for arrival`);
-					await sleep(secs * 1000, this.signal);
-					continue;
-				}
-				log.error(err instanceof Error ? err.message : err);
-				await sleep(config.errorBackoffMs, this.signal);
-			}
-		}
-		log.info("bot stopped");
 	}
 }

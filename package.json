@@ -8,7 +8,8 @@
     "start": "bun run src/index.ts",
     "dev": "bun --watch run src/index.ts",
     "typecheck": "tsc --noEmit",
-    "test": "bun test"
+    "test": "bun test",
+    "register": "bun src/register.ts"
   },
   "dependencies": {
     "@neon/config": "^1.18.1",

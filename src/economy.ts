@@ -39,6 +39,8 @@ export class Economy {
 		private readonly belts: () => PoiInfo[],
 		/** Jumps from a belt's system to where the bot sells. */
 		private readonly hopsToSell: (poi: PoiInfo) => number,
+		/** Extra credits per unit on top of the market (open mining contracts). */
+		private readonly bonus: (itemId: string) => number = () => 0,
 	) {}
 
 	/** Credits per unit: latest lowest ask seen, else catalog value. */
@@ -64,9 +66,11 @@ export class Economy {
 	 * Expected credits per unit mined at a belt with these filters. Uses the
 	 * ore mix actually mined there when known, else the deposits seen (weighted
 	 * by richness). Depleted deposits and filtered ores are left out; 0 when
-	 * nothing is left.
+	 * nothing is left. With `contracts`, ore open contracts still need is
+	 * worth their reward per unit on top (for choosing where to mine, not for
+	 * judging upgrades: a contract pays once).
 	 */
-	valuePerUnit(poi: PoiInfo, filters: Set<string>): number {
+	valuePerUnit(poi: PoiInfo, filters: Set<string>, contracts = false): number {
 		const left = new Set(
 			(poi.deposits ?? [])
 				.filter((d) => d.remaining === -1 || (d.remaining ?? 0) > 0)
@@ -82,7 +86,7 @@ export class Economy {
 			if (w <= 0 || filters.has(id) || (poi.deposits && !left.has(id)))
 				continue;
 			units += w;
-			value += w * this.price(id);
+			value += w * (this.price(id) + (contracts ? this.bonus(id) : 0));
 		}
 		return units > 0 ? value / units : 0;
 	}
@@ -112,19 +116,22 @@ export class Economy {
 	}
 
 	/** Credits per hour mining this belt with this fit. */
-	rate(fit: Fit, poi: PoiInfo): number {
-		const vpu = this.valuePerUnit(poi, fit.filters);
+	rate(fit: Fit, poi: PoiInfo, contracts = false): number {
+		const vpu = this.valuePerUnit(poi, fit.filters, contracts);
 		if (vpu <= 0) return 0;
 		return (
 			this.perf.unitsPerHour(fit.cargo, fit.power, this.overheadSecs(poi)) * vpu
 		);
 	}
 
-	/** The best belt in range for this fit, and its credits per hour. */
-	best(fit: Fit): { poi?: PoiInfo; cph: number } {
+	/**
+	 * The best belt in range for this fit, and its credits per hour; with
+	 * `contracts`, counting open mining contracts.
+	 */
+	best(fit: Fit, contracts = false): { poi?: PoiInfo; cph: number } {
 		let best: { poi?: PoiInfo; cph: number } = { cph: 0 };
 		for (const poi of this.belts()) {
-			const cph = this.rate(fit, poi);
+			const cph = this.rate(fit, poi, contracts);
 			if (cph > best.cph) best = { poi, cph };
 		}
 		return best;

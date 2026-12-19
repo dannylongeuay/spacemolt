@@ -77,6 +77,8 @@ export class Shipyard {
 		private readonly catalog: Catalog,
 		private readonly memory: Memory,
 		private readonly economy: Economy,
+		/** Hull classes of this empire (or neutral) only. */
+		private readonly empire: string,
 	) {}
 
 	private get cmd() {
@@ -226,7 +228,7 @@ export class Shipyard {
 				(c) =>
 					c.id !== current.id &&
 					(PILOTING_FOR_TIER[c.tier ?? 0] ?? 0) <= piloting &&
-					(c.faction === undefined || c.faction === config.allowedEmpire) &&
+					(c.faction === undefined || c.faction === this.empire) &&
 					c.utility_slots >= mods.length &&
 					c.cpu_capacity >= cpu &&
 					c.power_capacity >= power,

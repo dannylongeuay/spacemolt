@@ -1,0 +1,576 @@
+import type { Account } from "@spacemolt/lib";
+import { config } from "./config.ts";
+import { isMining } from "./contracts.ts";
+import { log, sleep } from "./log.ts";
+import type { Memory, PoiInfo } from "./memory.ts";
+import { chartCurrentSystem, goToPoi, goToSystem } from "./nav.ts";
+import type { Profile } from "./players.ts";
+import { type Catalog, recordMarketPrices, sellCargo } from "./trade.ts";
+
+type Commands = Account["commands"]["spacemolt"];
+type Offer = NonNullable<
+	Awaited<ReturnType<Commands["get_missions"]>>["structuredContent"]
+>["missions"][number];
+type Missions = {
+	active: Active[];
+	max_missions: number;
+};
+type Active = {
+	mission_id: string;
+	template_id?: string;
+	title: string;
+	type: string;
+	percent_complete: number;
+	expires_in_ticks: number;
+	no_expiry?: boolean;
+	rewards: { credits: number };
+	objectives?: Progress[];
+};
+type Progress = {
+	completed: boolean;
+	current: number;
+	required: number;
+	description: string;
+	type: string;
+	item_id?: string;
+	in_cargo?: number;
+	system_id?: string;
+	target_base?: string;
+	target_player?: string;
+};
+
+/** Mission kinds the runner does not take: combat, smuggling, salvage, pooled. */
+const UNSUPPORTED =
+	/mining|(^|_)mine(_|$)|kill|bounty|patrol|combat|cull|hunt|pirate|smuggl|salvage|wreck|community|escort|rescue|distress/i;
+
+/** Where an objective sends the ship. */
+interface Destination {
+	systemId?: string;
+	baseId?: string;
+}
+
+/**
+ * Mission runner: keeps mission slots full of deliveries and visits that point
+ * the same way, flies the nearest unfinished objective, and turns missions in
+ * at their destination. Combat, smuggling, salvage and community jobs are
+ * skipped; a delivery's goods are bought at the station it was accepted at
+ * when the mission does not provide them.
+ */
+export class MissionBot {
+	private readonly home: string;
+	/** When each station's board was last read, by base id. */
+	private readonly boardReadAt = new Map<string, number>();
+	/** Base each mission was accepted at, by mission id (this run). */
+	private readonly acceptedAt = new Map<string, string>();
+	/** Missions (template or mission ids) given up on: never re-accepted. */
+	private readonly skip = new Set<string>();
+	/** Jumps to systems from the current one, cleared every step. */
+	private readonly routeCache = new Map<string, number | null>();
+
+	constructor(
+		private readonly account: Account,
+		private readonly profile: Profile,
+		private readonly memory: Memory,
+		private readonly catalog: Catalog,
+		private readonly signal: AbortSignal,
+	) {
+		this.home = profile.homeSystem ?? account.location?.system_id ?? "unknown";
+	}
+
+	private get s(): Commands {
+		return this.account.commands.spacemolt;
+	}
+
+	private get here(): string | undefined {
+		return this.account.location?.system_id ?? undefined;
+	}
+
+	private get dockedBase(): string | undefined {
+		return this.account.location?.docked_at ?? undefined;
+	}
+
+	private freeCargo(): number {
+		const s = this.account.ship;
+		return s ? s.cargo_capacity - s.cargo_used : 0;
+	}
+
+	private inCargo(itemId: string): number {
+		return (this.account.cargo ?? [])
+			.filter((c) => c.item_id === itemId)
+			.reduce((n, c) => n + c.quantity, 0);
+	}
+
+	private stationOfBase(baseId: string): PoiInfo | undefined {
+		return this.memory.pois().find((p) => p.baseId === baseId);
+	}
+
+	/** Jumps from here to a system (charted connections, else find_route). */
+	private async jumps(systemId: string): Promise<number | null> {
+		const here = this.here;
+		if (!here || here === systemId) return 0;
+		const key = `${here}>${systemId}`;
+		if (this.routeCache.has(key)) return this.routeCache.get(key) ?? null;
+		let n: number | null = null;
+		try {
+			const plan = (await this.s.find_route({ id: systemId }))
+				.structuredContent;
+			if (plan?.found)
+				n = plan.route.filter((h) => h.system_id !== here).length;
+		} catch {
+			n = null;
+		}
+		this.routeCache.set(key, n);
+		return n;
+	}
+
+	/** Owning empire of a system ("" = unclaimed, lawless). */
+	private async empireOf(systemId: string): Promise<string> {
+		const known =
+			this.memory.empire(systemId) ?? this.memory.system(systemId)?.empire;
+		if (known !== undefined) return known;
+		const sc = (await this.s.inspect({ id: systemId }).catch(() => undefined))
+			?.structuredContent as { system?: { empire?: string } } | undefined;
+		const empire = sc?.system?.empire ?? "";
+		this.memory.recordEmpire(systemId, empire);
+		return empire;
+	}
+
+	private destOf(o: {
+		system_id?: string;
+		target_base?: string;
+		target_base_id?: string;
+	}): Destination {
+		const baseId = o.target_base_id ?? o.target_base;
+		const systemId =
+			o.system_id ??
+			(baseId ? this.stationOfBase(baseId)?.systemId : undefined);
+		return { systemId, baseId };
+	}
+
+	private async missions(): Promise<Missions> {
+		const sc = (await this.s.get_active_missions()).structuredContent as
+			| { missions?: Missions }
+			| undefined;
+		return sc?.missions ?? { active: [], max_missions: 5 };
+	}
+
+	/** Why an offer is not taken, or undefined to take it. */
+	private async rejectReason(offer: Offer): Promise<string | undefined> {
+		if (this.skip.has(offer.template_id ?? offer.mission_id))
+			return "given up before";
+		if (UNSUPPORTED.test(offer.type) || UNSUPPORTED.test(offer.title))
+			return `type ${offer.type}`;
+		if (offer.community) return "community";
+		if (offer.cargo_liability) return "smuggling";
+		if (offer.required_modules?.length)
+			return `needs ${offer.required_modules.join(", ")}`;
+		if (offer.rewards.credits < config.missionMinCredits)
+			return `pays ${offer.rewards.credits}cr`;
+		const objectives = offer.objectives ?? [];
+		if (!objectives.length) return "no objectives";
+
+		let units = 0;
+		let farthest = 0;
+		for (const o of objectives) {
+			if (o.target_player) return "targets a player";
+			if (UNSUPPORTED.test(o.type)) return `objective ${o.type}`;
+			const dest = this.destOf(o);
+			// Goods already aboard (e.g. left from an earlier run) need no room.
+			if (o.item_id)
+				units += Math.max(0, (o.quantity ?? 0) - this.inCargo(o.item_id));
+			// Goods are delivered to a station; anything else needs a system.
+			if (o.item_id && !dest.baseId)
+				return `objective ${o.type} has no target station`;
+			if (!dest.systemId) return `objective ${o.type} has no destination`;
+			const n = await this.jumps(dest.systemId);
+			if (n === null) return `no route to ${dest.systemId}`;
+			if (n > this.profile.maxJumps) return `${n} jumps away`;
+			if (dest.systemId !== this.here && !(await this.empireOf(dest.systemId)))
+				return `${dest.systemId} is lawless`;
+			farthest = Math.max(farthest, n);
+		}
+		// Provided goods also take cargo space.
+		for (const q of Object.values(offer.provided_items ?? {})) units += q;
+		if (units > this.freeCargo()) return `needs ${units} cargo space`;
+		if (offer.expires_in_ticks < farthest * config.missionTicksPerJump)
+			return "not enough time";
+		return undefined;
+	}
+
+	/** Credits per jump, with a bonus for destinations already on the route. */
+	private async score(
+		offer: Offer,
+		activeSystems: Set<string>,
+	): Promise<number> {
+		let jumps = 0;
+		let shared = false;
+		for (const o of offer.objectives ?? []) {
+			const sys = this.destOf(o).systemId;
+			if (!sys) continue;
+			jumps = Math.max(jumps, (await this.jumps(sys)) ?? 0);
+			if (activeSystems.has(sys)) shared = true;
+		}
+		return (offer.rewards.credits / (1 + jumps)) * (shared ? 1.5 : 1);
+	}
+
+	/** Destination systems of active missions' unfinished objectives. */
+	private activeSystems(active: Active[]): Set<string> {
+		const out = new Set<string>();
+		for (const m of active)
+			for (const o of m.objectives ?? [])
+				if (!o.completed) {
+					const sys = this.destOf(o).systemId;
+					if (sys) out.add(sys);
+				}
+		return out;
+	}
+
+	/** Repair and refuel. Assumes docked. */
+	private async service(): Promise<void> {
+		const ship = this.account.ship;
+		if (ship && ship.hull < ship.max_hull * config.repairBelow) {
+			const r = await this.s.repair({}).catch(() => undefined);
+			if (r) log.info(`repaired hull (${r.delta?.details?.cost ?? "?"}cr)`);
+		}
+		if (ship && ship.fuel < ship.max_fuel * config.refuelBelow) {
+			const r = await this.s.refuel({}).catch(() => undefined);
+			if (r) log.info(`refuelled (${r.delta?.details?.cost ?? "?"}cr)`);
+		}
+	}
+
+	/** Sell cargo no active mission needs (e.g. leftovers of dropped ones). */
+	private async sellSpare(missions: Missions): Promise<void> {
+		const keep = new Set<string>();
+		for (const m of missions.active)
+			for (const o of m.objectives ?? []) if (o.item_id) keep.add(o.item_id);
+		const spare = (this.account.cargo ?? []).some(
+			(c) => c.quantity > 0 && !keep.has(c.item_id),
+		);
+		if (!spare) return;
+		await sellCargo(this.account, this.memory, this.catalog, keep).catch(
+			(err) =>
+				log.info(
+					`selling spare cargo: ${err instanceof Error ? err.message : err}`,
+				),
+		);
+	}
+
+	/** Turn in every mission that can be completed here. Returns how many. */
+	private async turnIn(active: Active[]): Promise<number> {
+		let done = 0;
+		for (const m of active) {
+			const ready =
+				m.percent_complete >= 100 ||
+				(m.objectives ?? []).every(
+					(o) =>
+						o.completed ||
+						(o.item_id &&
+							(o.in_cargo ?? 0) >= o.required - o.current &&
+							(!o.target_base || o.target_base === this.dockedBase)),
+				);
+			if (!ready) continue;
+			try {
+				const r = (await this.s.complete_mission({ id: m.mission_id })).delta
+					?.details;
+				done++;
+				const xp = Object.entries(r?.skill_xp_gained ?? {})
+					.map(([k, v]) => `${v} ${k}`)
+					.join(", ");
+				log.info(
+					`completed "${m.title}": +${r?.credits_earned ?? 0}cr${xp ? `, xp ${xp}` : ""} (credits ${this.account.credits})`,
+				);
+				if (r?.chain_next) await this.accept(r.chain_next, "next in chain");
+			} catch (err) {
+				// Not actually done yet (e.g. progress lags): try again later.
+				log.info(
+					`"${m.title}" not ready: ${err instanceof Error ? err.message : err}`,
+				);
+			}
+		}
+		return done;
+	}
+
+	/** Accept a mission by template or mission id. */
+	private async accept(id: string, why: string): Promise<boolean> {
+		try {
+			const r = (await this.s.accept_mission({ template_id: id })).delta
+				?.details;
+			log.info(`accepted "${r?.title ?? id}" (${why})`);
+			if (r?.mission_id && this.dockedBase)
+				this.acceptedAt.set(r.mission_id, this.dockedBase);
+			return true;
+		} catch (err) {
+			log.info(
+				`could not accept ${id}: ${err instanceof Error ? err.message : err}`,
+			);
+			this.skip.add(id);
+			return false;
+		}
+	}
+
+	/**
+	 * Buy goods that accepted deliveries need and the mission did not provide.
+	 * A mission whose goods cannot be bought here at a profit is abandoned.
+	 */
+	private async stockUp(active: Active[]): Promise<void> {
+		const market = this.account.commands.spacemolt_market;
+		for (const m of active) {
+			for (const o of m.objectives ?? []) {
+				// Only deliveries (goods to a station) are bought for.
+				if (o.completed || !o.item_id || !o.target_base) continue;
+				const need = o.required - o.current - this.inCargo(o.item_id);
+				if (need <= 0) continue;
+				let ok = false;
+				try {
+					const est = (
+						await market.estimate_purchase({
+							item_id: o.item_id,
+							quantity: need,
+						})
+					).structuredContent;
+					if (
+						est &&
+						est.unfilled === 0 &&
+						est.total_cost < m.rewards.credits &&
+						(this.account.credits ?? 0) - est.total_cost >= config.creditReserve
+					) {
+						await this.s.buy({ id: o.item_id, quantity: need });
+						log.info(
+							`bought ${need} ${o.item_id} for "${m.title}" (${est.total_cost}cr)`,
+						);
+						ok = true;
+					}
+				} catch (err) {
+					log.info(
+						`buying ${o.item_id}: ${err instanceof Error ? err.message : err}`,
+					);
+				}
+				// Only give up where it was accepted: another station on the way
+				// may simply not sell these goods.
+				if (!ok && this.acceptedAt.get(m.mission_id) === this.dockedBase) {
+					log.info(
+						`abandoning "${m.title}": can't source ${need} ${o.item_id} here`,
+					);
+					this.skip.add(m.template_id ?? m.mission_id);
+					await this.s.abandon_mission({ id: m.mission_id }).catch(() => {});
+					break;
+				}
+			}
+		}
+	}
+
+	/** Read the board here and fill free slots with the best missions. */
+	private async fillSlots(missions: Missions): Promise<number> {
+		const baseId = this.dockedBase;
+		if (!baseId) return 0;
+		const free = missions.max_missions - missions.active.length;
+		if (free <= 0) return 0;
+		const last = this.boardReadAt.get(baseId) ?? 0;
+		if (Date.now() - last < config.boardRefreshMs) return 0;
+		this.boardReadAt.set(baseId, Date.now());
+
+		let offers: Offer[];
+		try {
+			offers = (await this.s.get_missions()).structuredContent?.missions ?? [];
+		} catch (err) {
+			log.info(`no mission board: ${err instanceof Error ? err.message : err}`);
+			return 0;
+		}
+		const route = this.activeSystems(missions.active);
+		const doable: { offer: Offer; score: number }[] = [];
+		const skipped = new Map<string, number>();
+		for (const offer of offers) {
+			const why = await this.rejectReason(offer);
+			if (why) {
+				// Group "3 jumps away", "pays 150cr" etc. by their wording.
+				const key = why.replace(/\d+/g, "N");
+				skipped.set(key, (skipped.get(key) ?? 0) + 1);
+				continue;
+			}
+			doable.push({ offer, score: await this.score(offer, route) });
+		}
+		doable.sort((a, b) => b.score - a.score);
+		const reasons = [...skipped]
+			.sort((a, b) => b[1] - a[1])
+			.map(([why, n]) => `${n} ${why}`)
+			.join("; ");
+		log.info(
+			`board: ${offers.length} missions, ${doable.length} doable, ${free} slot(s) free${reasons ? ` (skipped: ${reasons})` : ""}`,
+		);
+		let taken = 0;
+		for (const { offer } of doable) {
+			if (taken >= free) break;
+			const id = offer.template_id ?? offer.mission_id;
+			if (await this.accept(id, `${offer.rewards.credits}cr, ${offer.type}`))
+				taken++;
+		}
+		return taken;
+	}
+
+	/** The nearest unfinished objective's destination. */
+	private async nextDestination(
+		active: Active[],
+	): Promise<Destination | undefined> {
+		let best: { dest: Destination; n: number } | undefined;
+		for (const m of active) {
+			for (const o of m.objectives ?? []) {
+				if (o.completed) continue;
+				const dest = this.destOf(o);
+				if (!dest.systemId) continue;
+				const n = (await this.jumps(dest.systemId)) ?? Number.POSITIVE_INFINITY;
+				// Already docked at a delivery's station: nothing more to fly to.
+				if (dest.baseId && dest.baseId === this.dockedBase) continue;
+				if (!best || n < best.n) best = { dest, n };
+			}
+		}
+		return best?.dest;
+	}
+
+	/** Fly to a destination and dock at its station (or any station there). */
+	private async goTo(dest: Destination): Promise<void> {
+		if (!dest.systemId) return;
+		if (this.here !== dest.systemId) {
+			if (this.dockedBase) await this.s.undock();
+			await goToSystem(this.account, this.memory, dest.systemId);
+		}
+		if (this.here && !this.memory.system(this.here))
+			await chartCurrentSystem(this.account, this.memory);
+		const station =
+			(dest.baseId && this.stationOfBase(dest.baseId)) ||
+			this.memory.stationsIn(dest.systemId)[0];
+		if (!station) {
+			log.info(`no station in ${dest.systemId}; objective reached in space`);
+			return;
+		}
+		if (this.dockedBase === station.baseId) return;
+		await goToPoi(this.account, this.memory, station.id);
+		log.info(`docking at ${station.name}`);
+		await this.s.dock();
+	}
+
+	/** Nearest charted station in range whose board has not been read lately. */
+	private async staleBoard(): Promise<PoiInfo | undefined> {
+		const now = Date.now();
+		let best: { poi: PoiInfo; n: number } | undefined;
+		for (const poi of this.memory.pois()) {
+			if (!poi.baseId || poi.baseId === this.dockedBase) continue;
+			if (now - (this.boardReadAt.get(poi.baseId) ?? 0) < config.boardRefreshMs)
+				continue;
+			const n = await this.jumps(poi.systemId);
+			if (n === null || n > this.profile.maxJumps) continue;
+			if (!(await this.empireOf(poi.systemId))) continue;
+			if (!best || n < best.n) best = { poi, n };
+		}
+		return best?.poi;
+	}
+
+	private async dockHere(): Promise<boolean> {
+		if (this.dockedBase) return true;
+		const here = this.here;
+		if (here && !this.memory.system(here))
+			await chartCurrentSystem(this.account, this.memory);
+		const station =
+			(here && this.memory.stationsIn(here)[0]) ||
+			this.memory.stationsIn(this.home)[0];
+		if (!station) return false;
+		await goToPoi(this.account, this.memory, station.id);
+		log.info(`docking at ${station.name}`);
+		await this.s.dock();
+		return true;
+	}
+
+	/** One decision: hand in, take missions, fly, explore or wait. */
+	async step(): Promise<void> {
+		this.routeCache.clear();
+		const loc = this.account.location;
+		if (loc?.system_id && !this.memory.system(loc.system_id))
+			await chartCurrentSystem(this.account, this.memory);
+
+		if (!(await this.dockHere())) {
+			log.warn("no known station to dock at; waiting");
+			await sleep(config.idleWaitMs, this.signal);
+			return;
+		}
+		await this.service();
+		await recordMarketPrices(this.account, this.memory).catch(() => {});
+		await this.sellSpare(await this.missions());
+
+		let missions = await this.missions();
+		if (await this.turnIn(missions.active)) missions = await this.missions();
+		if (await this.fillSlots(missions)) missions = await this.missions();
+		// Goods for deliveries (also ones held over from an earlier run), then
+		// hand in whatever those goods completed.
+		await this.stockUp(missions.active);
+		missions = await this.missions();
+		if (await this.turnIn(missions.active)) missions = await this.missions();
+
+		const dest = await this.nextDestination(missions.active);
+		if (dest) {
+			log.info(
+				`heading to ${dest.baseId ? (this.stationOfBase(dest.baseId)?.name ?? dest.baseId) : dest.systemId} (${missions.active.length}/${missions.max_missions} missions)`,
+			);
+			await this.goTo(dest);
+			return;
+		}
+		if (missions.active.length) {
+			// Unfinished objectives with nowhere known to go: try handing the
+			// mission in here, and drop it only if the server refuses.
+			for (const m of missions.active) {
+				if (m.objectives?.every((o) => o.completed)) continue;
+				// Mining contracts from bootstrapping finish when it mines again.
+				if (isMining(m.type)) continue;
+				if (await this.turnIn([{ ...m, percent_complete: 100 }])) continue;
+				log.info(`abandoning "${m.title}": no reachable objective`);
+				this.skip.add(m.template_id ?? m.mission_id);
+				await this.s.abandon_mission({ id: m.mission_id }).catch(() => {});
+			}
+			return;
+		}
+
+		// Nothing to do here: look at another board, else wait for this one.
+		const next = await this.staleBoard();
+		if (next) {
+			log.info(`nothing doable here; checking the board at ${next.name}`);
+			await this.goTo({ systemId: next.systemId, baseId: next.baseId });
+			return;
+		}
+		// No other board known: chart the nearest policed system in range.
+		const unknown = await this.unchartedSystem();
+		if (unknown) {
+			log.info(`nothing doable here; exploring ${unknown} for more boards`);
+			await this.goTo({ systemId: unknown });
+			return;
+		}
+		log.info("no doable missions in range; waiting");
+		await sleep(config.idleWaitMs, this.signal);
+	}
+
+	/** Nearest uncharted, policed system within range of home. */
+	private async unchartedSystem(): Promise<string | undefined> {
+		// Breadth-first over charted connections from home.
+		const dist = new Map([[this.home, 0]]);
+		const queue = [this.home];
+		const found: string[] = [];
+		while (queue.length) {
+			const id = queue.shift() as string;
+			const d = dist.get(id) as number;
+			const sys = this.memory.system(id);
+			if (!sys) {
+				found.push(id);
+				continue;
+			}
+			if (d >= this.profile.maxJumps) continue;
+			for (const next of sys.connections) {
+				if (dist.has(next)) continue;
+				dist.set(next, d + 1);
+				queue.push(next);
+			}
+		}
+		for (const id of found) {
+			if (this.skip.has(`system:${id}`)) continue;
+			if (await this.empireOf(id)) return id;
+			this.skip.add(`system:${id}`);
+		}
+		return undefined;
+	}
+}

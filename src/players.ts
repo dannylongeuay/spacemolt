@@ -1,0 +1,38 @@
+/**
+ * Who plays what. Every account the Clerk key owns is run by the bot for its
+ * role; an account without a profile here is skipped.
+ */
+export type Role = "miner" | "missions";
+
+export interface Profile {
+	role: Role;
+	/** Starting empire: miners stay in its space and buy its hulls. */
+	empire: string;
+	/**
+	 * Home system: range is measured from here and the bot falls back to it
+	 * for docking. Omit to use wherever the ship is when the bot starts.
+	 */
+	homeSystem?: string;
+	/** Operate in systems at most this many jumps from home. */
+	maxJumps: number;
+	/**
+	 * Mine until holding this many credits before turning to the role
+	 * (default `config.bootstrapCredits`; miners never switch).
+	 */
+	bootstrapCredits?: number;
+}
+
+export const players: Record<string, Profile> = {
+	/** Nebula miner: mines and sells ore, reinvests in lasers, cargo and hulls. */
+	Dean: { role: "miner", empire: "nebula", homeSystem: "haven", maxJumps: 2 },
+	/**
+	 * Solarian mission runner: keeps mission slots full of deliveries and
+	 * visits that point the same way, and works the storyline chains.
+	 */
+	Solo: {
+		role: "missions",
+		empire: "solarian",
+		homeSystem: "sol",
+		maxJumps: 4,
+	},
+};

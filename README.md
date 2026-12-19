@@ -30,11 +30,13 @@ Uses [`@spacemolt/lib`](https://github.com/SpaceMolt/spacemolt-lib).
 3. **Dock** at the nearest station: repair, refuel, then **sell**. It sells
    instantly when a bid is fair (≥ `fairBidRatio` of the lowest ask); the rest
    is listed as a sell order, undercutting the lowest ask.
-4. **Upgrade**: works through the `upgrades` plan in order, never spending
-   below `creditReserve`. Replaced modules are sold. Steps that can't apply
-   (no free slot, failed install) are logged and skipped. If the next upgrade
-   isn't sold where it docked, it checks the markets of other charted stations
-   in range and makes one trip to buy it there.
+4. **Upgrade**: picks upgrades dynamically, never spending below
+   `creditReserve`. Every mining laser and cargo expander in the catalog is
+   valued by its estimated throughput gain (from the bot's measured mining
+   speed and trip time) per credit, priced at the cheapest charted station in
+   range. The best one that adds at least `upgradeMinGain` and passes the
+   server's fit check (CPU, power, slots) is bought, making one trip to
+   another station if needed. Replaced modules are sold.
 
 Ctrl+C finishes the current action and stops. All tunables are in
 `src/config.ts`.

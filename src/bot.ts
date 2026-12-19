@@ -9,8 +9,9 @@ import {
 	goToSystem,
 	observeDeposits,
 } from "./nav.ts";
+import { Perf } from "./perf.ts";
 import { type Catalog, sellCargo } from "./trade.ts";
-import { applyUpgrades } from "./upgrade.ts";
+import { applyUpgrades, miningPower } from "./upgrade.ts";
 
 /** Belts the bot can mine with a mining laser. */
 const MINABLE_TYPES = new Set(["asteroid_belt", "asteroid"]);
@@ -23,6 +24,8 @@ type Target =
 export class MinerBot {
 	/** Bought modules waiting to be installed: never sold. */
 	private readonly keep = new Set<string>();
+	/** Measured mining speed and trip time, for valuing upgrades. */
+	private readonly perf = new Perf();
 
 	constructor(
 		private readonly account: Account,
@@ -138,9 +141,6 @@ export class MinerBot {
 			.sort((a, b) => this.hops(a.systemId) - this.hops(b.systemId));
 	}
 
-	private slotOf = (id: string): string | undefined =>
-		(this.catalog.item(id) as { slot?: string } | undefined)?.slot;
-
 	/**
 	 * Repair, refuel, sell, upgrade. Assumes docked. If the next upgrade is
 	 * sold at another station in range, go there once and buy it.
@@ -163,7 +163,8 @@ export class MinerBot {
 		await sellCargo(this.account, this.memory, this.catalog, this.keep);
 		const shop = await applyUpgrades(
 			this.account,
-			this.slotOf,
+			this.catalog,
+			this.perf,
 			this.keep,
 			shops,
 		);
@@ -187,6 +188,9 @@ export class MinerBot {
 		const poiId = this.account.location?.poi_id;
 		const used = () => this.account.ship?.cargo_used ?? 0;
 		const start = used();
+		const startedAt = Date.now();
+		const power = miningPower(this.account, this.catalog);
+		this.perf.mineStart();
 		let misses = 0;
 		let exhausted = false;
 		while (!this.signal.aborted && !this.cargoFull) {
@@ -218,6 +222,7 @@ export class MinerBot {
 		// The location can still list ore after the server says the belt is
 		// depleted; do not let it undo the exhausted mark.
 		if (!exhausted) observeDeposits(this.account, this.memory);
+		this.perf.mineEnd(used() - start, (Date.now() - startedAt) / 1000, power);
 		const s = this.account.ship;
 		log.info(
 			`mined ${used() - start} units (cargo ${s?.cargo_used}/${s?.cargo_capacity})`,

@@ -160,6 +160,7 @@ export class MinerBot {
 		const used = () => this.account.ship?.cargo_used ?? 0;
 		const start = used();
 		let misses = 0;
+		let exhausted = false;
 		while (!this.signal.aborted && !this.cargoFull) {
 			try {
 				const before = used();
@@ -176,15 +177,19 @@ export class MinerBot {
 					err instanceof SpacemoltError &&
 					["depleted", "deposit_too_sparse", "cargo_full"].includes(err.code)
 				) {
-					if (err.code !== "cargo_full" && poiId)
+					if (err.code !== "cargo_full" && poiId) {
 						this.memory.markExhausted(poiId);
+						exhausted = true;
+					}
 					log.info(`stopped mining: ${err.code}`);
 					break;
 				}
 				throw err;
 			}
 		}
-		observeDeposits(this.account, this.memory);
+		// The location can still list ore after the server says the belt is
+		// depleted; do not let it undo the exhausted mark.
+		if (!exhausted) observeDeposits(this.account, this.memory);
 		const s = this.account.ship;
 		log.info(
 			`mined ${used() - start} units (cargo ${s?.cargo_used}/${s?.cargo_capacity})`,

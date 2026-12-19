@@ -15,8 +15,26 @@ interface ModuleStats {
 	id: string;
 	name: string;
 	slot?: string;
+	type?: string;
 	mining_power?: number;
 	cargo_bonus?: number;
+	/** Set on modules that consume ammunition to work. */
+	ammo_type?: string;
+	/** Set on modules with restrictions (gas/ice/rad only, common ore only, …). */
+	special?: unknown;
+	quest_item?: unknown;
+}
+
+/**
+ * Modules the bot can use as-is: plain asteroid mining modules and cargo
+ * expanders. Excludes gas/ice/radiation harvesters (type "utility"),
+ * ammo-fed drills, and modules with special restrictions (strip miners skip
+ * non-common ore, the crystal probe only helps crystals, deep core rigs).
+ */
+function usable(m: ModuleStats | undefined): m is ModuleStats {
+	if (!m?.slot || m.ammo_type || m.special || m.quest_item) return false;
+	if ((m.mining_power ?? 0) > 0) return m.type === "mining";
+	return (m.cargo_bonus ?? 0) > 0;
 }
 
 /** A module purchase: what to buy, what it replaces, and what it is worth. */
@@ -62,11 +80,17 @@ const fitted = (account: Account): FittedModule[] =>
 const stats = (catalog: Catalog, id: string): ModuleStats | undefined =>
 	catalog.item(id) as ModuleStats | undefined;
 
-/** Mining power of the current fit: the strongest fitted laser. */
+/**
+ * Mining power of the current fit: the strongest fitted laser the bot can
+ * actually use (0 when none, e.g. only an ammo-fed drill is fitted).
+ */
 export function miningPower(account: Account, catalog: Catalog): number {
 	return Math.max(
 		0,
-		...fitted(account).map((m) => stats(catalog, m.type_id)?.mining_power ?? 0),
+		...fitted(account).map((m) => {
+			const st = stats(catalog, m.type_id);
+			return usable(st) ? (st.mining_power ?? 0) : 0;
+		}),
 	);
 }
 
@@ -114,7 +138,8 @@ function upgradeOptions(
 	const ship = account.ship;
 	const cargo = ship?.cargo_capacity ?? 0;
 	const power = miningPower(account, catalog);
-	const base = perf.unitsPerHour(cargo, power);
+	// With no usable laser, value lasers against a nominal power of 1.
+	const base = perf.unitsPerHour(cargo, Math.max(power, 1));
 	if (!ship || base <= 0) return [];
 
 	const freeUtility =
@@ -124,14 +149,20 @@ function upgradeOptions(
 			return slot === "utility";
 		}).length;
 
-	const lasers = mods.filter(
-		(m) => (stats(catalog, m.type_id)?.mining_power ?? 0) > 0,
-	);
-	const bestLaser = lasers.sort(
-		(a, b) =>
-			(stats(catalog, b.type_id)?.mining_power ?? 0) -
-			(stats(catalog, a.type_id)?.mining_power ?? 0),
-	)[0];
+	// The mining module to swap out: an unusable one first, else the strongest.
+	const minePower = (m: FittedModule) => {
+		const st = stats(catalog, m.type_id);
+		return usable(st) ? (st.mining_power ?? 0) : -1;
+	};
+	const bestLaser = mods
+		.filter((m) => (stats(catalog, m.type_id)?.mining_power ?? 0) > 0)
+		.sort((a, b) =>
+			minePower(a) < 0
+				? -1
+				: minePower(b) < 0
+					? 1
+					: minePower(b) - minePower(a),
+		)[0];
 	const expanders = mods
 		.filter((m) => (stats(catalog, m.type_id)?.cargo_bonus ?? 0) > 0)
 		.sort(
@@ -145,7 +176,7 @@ function upgradeOptions(
 	const gain = (c: number, p: number) => perf.unitsPerHour(c, p) / base - 1;
 
 	for (const item of catalog.items as readonly ModuleStats[]) {
-		if (!item.slot || failed.has(item.id)) continue;
+		if (!usable(item) || failed.has(item.id)) continue;
 		const mp = item.mining_power ?? 0;
 		const cb = item.cargo_bonus ?? 0;
 
@@ -254,7 +285,12 @@ export async function applyUpgrades(
 			logChanged("no worthwhile upgrade is sold at any known station in range");
 			return;
 		}
-		priced.sort((a, b) => b.gain / b.price - a.gain / a.price);
+		// Normally best gain per credit; with no usable laser, the best laser.
+		priced.sort((a, b) =>
+			miningPower(account, catalog) > 0
+				? b.gain / b.price - a.gain / a.price
+				: b.gain - a.gain,
+		);
 
 		const credits = account.credits ?? 0;
 		const affordable = priced.filter(

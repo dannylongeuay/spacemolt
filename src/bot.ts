@@ -252,6 +252,25 @@ export class MinerBot {
 			return;
 		}
 
+		// No usable mining module (e.g. an ammo-fed drill): re-fit before mining.
+		if (miningPower(this.account, this.catalog) === 0) {
+			await this.account.commands.spacemolt.get_ship({}).catch(() => {});
+			if (miningPower(this.account, this.catalog) === 0) {
+				log.warn("no usable mining module fitted; docking to re-fit");
+				await dockAtNearestStation(
+					this.account,
+					this.memory,
+					config.homeSystem,
+				);
+				await this.serviceAtStation();
+				if (miningPower(this.account, this.catalog) === 0) {
+					log.warn("still no usable mining module; waiting");
+					await sleep(config.idleWaitMs, this.signal);
+				}
+				return;
+			}
+		}
+
 		const target = this.chooseTarget();
 		switch (target.kind) {
 			case "mine": {

@@ -1,7 +1,3 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
-import { config } from "./config.ts";
-
 /** One deposit at a mining POI, as last observed. */
 export interface Deposit {
 	item_id: string;
@@ -38,22 +34,12 @@ interface MemoryData {
 	empires?: Record<string, string>;
 }
 
-/** Small persistent knowledge base: survives bot restarts. */
+/**
+ * In-process knowledge base. Nothing is written to disk: after a restart the
+ * bot re-learns belts, stations and prices as it goes.
+ */
 export class Memory {
-	private data: MemoryData;
-
-	constructor(private readonly file = config.memoryFile) {
-		try {
-			this.data = JSON.parse(readFileSync(file, "utf8")) as MemoryData;
-		} catch {
-			this.data = { systems: {}, pois: {}, prices: {} };
-		}
-	}
-
-	save(): void {
-		mkdirSync(dirname(this.file), { recursive: true });
-		writeFileSync(this.file, JSON.stringify(this.data, null, 2));
-	}
+	private readonly data: MemoryData = { systems: {}, pois: {}, prices: {} };
 
 	system(id: string): SystemInfo | undefined {
 		return this.data.systems[id];
@@ -74,7 +60,6 @@ export class Memory {
 		this.data.systems[sys.id] = sys;
 		for (const p of pois)
 			this.data.pois[p.id] = { ...this.data.pois[p.id], ...p };
-		this.save();
 	}
 
 	recordDeposits(poiId: string, deposits: Deposit[]): void {
@@ -86,7 +71,6 @@ export class Memory {
 			remaining: d.remaining,
 		}));
 		poi.seenAt = Date.now();
-		this.save();
 	}
 
 	/** Mark a POI as currently not worth mining (depleted / too sparse). */
@@ -95,13 +79,11 @@ export class Memory {
 		if (!poi) return;
 		poi.deposits = (poi.deposits ?? []).map((d) => ({ ...d, remaining: 0 }));
 		poi.seenAt = Date.now();
-		this.save();
 	}
 
 	recordEmpire(systemId: string, empire: string): void {
 		this.data.empires ??= {};
 		this.data.empires[systemId] = empire;
-		this.save();
 	}
 
 	empire(systemId: string): string | undefined {

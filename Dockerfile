@@ -28,10 +28,6 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY package.json tsconfig.json ./
 COPY --from=check /app/src ./src
 
-# The bot's learned memory (belts, prices) lives here; mount a volume to keep it.
-RUN mkdir -p data && chown bun:bun data
-VOLUME ["/app/data"]
-
 USER bun
 
 # Requires SPACEMOLT_CLERK_API_KEY at runtime.

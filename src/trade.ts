@@ -77,7 +77,6 @@ export async function sellCargo(
 		});
 		log.info(`listed ${remaining} ${name} at ${price}cr each`);
 	}
-	memory.save();
 }
 
 /** Lowest ask for an item at the docked station, or undefined if nobody sells it. */

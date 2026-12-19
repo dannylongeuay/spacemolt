@@ -24,7 +24,8 @@ Uses [`@spacemolt/lib`](https://github.com/SpaceMolt/spacemolt-lib).
 1. **Find ore**: picks the most valuable known asteroid belt within
    `maxJumps` of `homeSystem`, only in `allowedEmpire` (policed) space. It
    charts unknown systems and belts as it goes. Without a survey scanner, ore
-   is only visible on arrival, so what it learns is kept in `data/memory.json`.
+   is only visible on arrival. What it learns is held in memory only; nothing
+   is written to disk, so after a restart it re-charts nearby space.
 2. **Mine** until the hold is full or the deposit gives out.
 3. **Dock** at the nearest station: repair, refuel, then **sell**. It sells
    instantly when a bid is fair (≥ `fairBidRatio` of the lowest ask); the rest
@@ -40,11 +41,11 @@ Ctrl+C finishes the current action and stops. All tunables are in
 ```sh
 docker build -t spacemolt .
 docker run -d --name spacemolt --restart unless-stopped \
-  --env-file .env -v spacemolt-data:/app/data spacemolt
+  --env-file .env spacemolt
 ```
 
-The `/app/data` volume keeps the bot's memory across restarts. `docker stop`
-shuts it down cleanly.
+The container is stateless: no volume is needed. `docker stop` shuts it down
+cleanly. Run only one instance per game account.
 
 Images are published to `ghcr.io/dannylongeuay/spacemolt` by
 `.github/workflows/release-and-publish.yml`. On each push to `main`,

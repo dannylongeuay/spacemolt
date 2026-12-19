@@ -43,9 +43,6 @@ export const config = {
 		{ install: "survey_scanner_i" },
 		{ install: "mining_laser_ii", replace: "mining_laser_i" },
 	] as UpgradeStep[],
-
-	/** Where the bot keeps what it has learned about belts, stations and prices. */
-	memoryFile: "data/memory.json",
 };
 
 export interface UpgradeStep {

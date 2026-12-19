@@ -11,6 +11,8 @@
     "test": "bun test"
   },
   "dependencies": {
+    "@neon/config": "^1.18.1",
+    "@neon/env": "^2.1.30",
     "@spacemolt/lib": "^25.2.1"
   },
   "devDependencies": {

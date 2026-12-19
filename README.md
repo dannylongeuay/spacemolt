@@ -31,7 +31,10 @@ Uses [`@spacemolt/lib`](https://github.com/SpaceMolt/spacemolt-lib).
    instantly when a bid is fair (≥ `fairBidRatio` of the lowest ask); the rest
    is listed as a sell order, undercutting the lowest ask.
 4. **Upgrade**: works through the `upgrades` plan in order, never spending
-   below `creditReserve`. Replaced modules are sold.
+   below `creditReserve`. Replaced modules are sold. Steps that can't apply
+   (no free slot, failed install) are logged and skipped. If the next upgrade
+   isn't sold where it docked, it checks the markets of other charted stations
+   in range and makes one trip to buy it there.
 
 Ctrl+C finishes the current action and stops. All tunables are in
 `src/config.ts`.

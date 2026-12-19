@@ -129,8 +129,27 @@ export class MinerBot {
 		return { kind: "idle" };
 	}
 
-	/** Repair, refuel, sell, upgrade. Assumes docked. */
+	/** Charted stations in range, where the bot may go to buy upgrades. */
+	private stationsInRange(): PoiInfo[] {
+		const range = this.inRange();
+		return this.memory
+			.pois()
+			.filter((p) => p.baseId && range.has(p.systemId))
+			.sort((a, b) => this.hops(a.systemId) - this.hops(b.systemId));
+	}
+
+	private slotOf = (id: string): string | undefined =>
+		(this.catalog.item(id) as { slot?: string } | undefined)?.slot;
+
+	/**
+	 * Repair, refuel, sell, upgrade. Assumes docked. If the next upgrade is
+	 * sold at another station in range, go there once and buy it.
+	 */
 	private async serviceAtStation(): Promise<void> {
+		await this.serviceHere(this.stationsInRange());
+	}
+
+	private async serviceHere(shops: PoiInfo[]): Promise<void> {
 		const s = this.account.commands.spacemolt;
 		const ship = this.account.ship;
 		if (ship && ship.hull < ship.max_hull * config.repairBelow) {
@@ -142,16 +161,25 @@ export class MinerBot {
 			log.info(`refuelled (${r.delta?.details?.cost ?? "?"}cr)`);
 		}
 		await sellCargo(this.account, this.memory, this.catalog, this.keep);
-		await applyUpgrades(
+		const shop = await applyUpgrades(
 			this.account,
-			(id) => (this.catalog.item(id) as { slot?: string } | undefined)?.slot,
+			this.slotOf,
 			this.keep,
+			shops,
 		);
 		// Sell any modules the upgrades replaced.
 		if (this.sellableCargo > 0) {
 			await sellCargo(this.account, this.memory, this.catalog, this.keep);
 		}
 		log.info(`credits: ${this.account.credits}`);
+
+		if (shop && !this.signal.aborted) {
+			await goToPoi(this.account, this.memory, shop.poi.id);
+			log.info(`docking at ${shop.poi.name}`);
+			await this.account.commands.spacemolt.dock();
+			// No further detours from here: if it sold out meanwhile, carry on.
+			await this.serviceHere([]);
+		}
 	}
 
 	/** Mine at the current POI until the hold is full or the deposit gives out. */

@@ -34,14 +34,20 @@ export const config = {
 	/**
 	 * Upgrade plan, applied in order whenever the bot is docked. A step with
 	 * `replace` swaps out that module; a step without it needs a free slot.
-	 * The Prospect has 2 utility slots and the mining laser takes one, so the
+	 * The Prospect has 2 utility slots (mining laser + cargo expander), so the
 	 * survey scanner only fits once a hull with more utility slots is flown.
+	 * Steps that can't apply are skipped, not waited on. A step not sold at the
+	 * docked station is bought at another charted station in range.
 	 */
 	upgrades: [
 		{ install: "cargo_expander_i" },
 		{ install: "cargo_expander_ii", replace: "cargo_expander_i" },
-		{ install: "survey_scanner_i" },
+		// Mining power 5 -> 12: fills the hold more than twice as fast.
 		{ install: "mining_laser_ii", replace: "mining_laser_i" },
+		{ install: "cargo_expander_iii", replace: "cargo_expander_ii" },
+		// Mining power 12 -> 22.
+		{ install: "mining_laser_iii", replace: "mining_laser_ii" },
+		{ install: "survey_scanner_i" },
 	] as UpgradeStep[],
 };
 

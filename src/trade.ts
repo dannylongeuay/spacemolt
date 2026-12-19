@@ -79,13 +79,20 @@ export async function sellCargo(
 	}
 }
 
-/** Lowest ask for an item at the docked station, or undefined if nobody sells it. */
+/**
+ * Lowest ask for an item at the docked station (or at the charted station
+ * `baseId`), or undefined if nobody sells it there.
+ */
 export async function lowestAsk(
 	account: Account,
 	itemId: string,
+	baseId?: string,
 ): Promise<number | undefined> {
 	const listing = (
-		await account.commands.spacemolt_market.view_market({ item_id: itemId })
+		await account.commands.spacemolt_market.view_market({
+			item_id: itemId,
+			...(baseId ? { base_id: baseId } : {}),
+		})
 	).structuredContent?.items?.find((i) => i.item_id === itemId);
 	return listing && listing.best_sell > 0 && listing.sell_quantity > 0
 		? listing.best_sell

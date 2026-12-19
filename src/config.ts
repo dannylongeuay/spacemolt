@@ -40,6 +40,11 @@ export const config = {
 	 */
 	upgradeMinGain: 0.05,
 	/**
+	 * Only buy an upgrade or hull that pays for itself within this many hours
+	 * of mining, from the extra credits per hour it is estimated to add.
+	 */
+	maxPaybackHours: 12,
+	/**
 	 * Commission a bigger hull (bare, the bot moves its modules over) at a
 	 * station with a shipyard when it adds at least this fraction of
 	 * throughput. Hulls are limited to `allowedEmpire` or neutral classes the

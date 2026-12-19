@@ -1,5 +1,6 @@
 import { type Account, SpacemoltError } from "@spacemolt/lib";
 import { config } from "./config.ts";
+import { Economy } from "./economy.ts";
 import { Shipyard } from "./hull.ts";
 import { log, sleep } from "./log.ts";
 import type { Memory, PoiInfo } from "./memory.ts";
@@ -11,7 +12,7 @@ import {
 	observeDeposits,
 } from "./nav.ts";
 import { Perf } from "./perf.ts";
-import { type Catalog, sellCargo } from "./trade.ts";
+import { type Catalog, recordMarketPrices, sellCargo } from "./trade.ts";
 import { applyUpgrades, miningPower } from "./upgrade.ts";
 
 /** Belts the bot can mine with a mining laser. */
@@ -25,8 +26,10 @@ type Target =
 export class MinerBot {
 	/** Bought modules waiting to be installed: never sold. */
 	private readonly keep = new Set<string>();
-	/** Measured mining speed and trip time, for valuing upgrades. */
+	/** Measured mining speed. */
 	private readonly perf = new Perf();
+	/** Credits per hour at belts, for choosing belts, upgrades and hulls. */
+	private readonly economy: Economy;
 	/** Hull commissions and swaps. */
 	private readonly shipyard: Shipyard;
 
@@ -36,7 +39,14 @@ export class MinerBot {
 		private readonly catalog: Catalog,
 		private readonly signal: AbortSignal,
 	) {
-		this.shipyard = new Shipyard(account, catalog, memory, this.perf);
+		this.economy = new Economy(
+			memory,
+			catalog,
+			this.perf,
+			() => this.knownBelts(),
+			(poi) => this.hopsToSell(poi),
+		);
+		this.shipyard = new Shipyard(account, catalog, memory, this.economy);
 	}
 
 	/** Units in cargo the bot would sell (everything but modules awaiting install). */
@@ -87,36 +97,42 @@ export class MinerBot {
 		return this.distances(here).get(systemId) ?? config.maxJumps * 2;
 	}
 
-	/** Estimated credits per unit of a deposit. */
-	private value(itemId: string): number {
+	/** Minable belts in range. */
+	private beltsInRange(): PoiInfo[] {
+		const range = this.inRange();
+		return this.memory
+			.pois()
+			.filter((p) => MINABLE_TYPES.has(p.type) && range.has(p.systemId));
+	}
+
+	/** Belts in range whose deposits were seen recently. */
+	private knownBelts(): PoiInfo[] {
+		const now = Date.now();
+		return this.beltsInRange().filter(
+			(p) => p.seenAt && now - p.seenAt <= config.staleAfterMs,
+		);
+	}
+
+	/** Jumps from a belt to where the bot sells: its own system, else home. */
+	private hopsToSell(poi: PoiInfo): number {
+		if (this.memory.stationsIn(poi.systemId).length) return 0;
 		return (
-			this.memory.price(itemId) ?? this.catalog.item(itemId)?.base_value ?? 1
+			this.distances(poi.systemId).get(config.homeSystem) ?? config.maxJumps
 		);
 	}
 
 	private chooseTarget(): Target {
 		const now = Date.now();
+		const belts = this.beltsInRange();
 		const range = this.inRange();
-		const belts = this.memory
-			.pois()
-			.filter((p) => MINABLE_TYPES.has(p.type) && range.has(p.systemId));
 
-		// 1. Best known belt with ore left, discounted by distance.
-		let best: { poi: PoiInfo; score: number } | undefined;
-		for (const poi of belts) {
-			if (!poi.seenAt || now - poi.seenAt > config.staleAfterMs) continue;
-			const score =
-				(poi.deposits ?? [])
-					.filter((d) => d.remaining === -1 || (d.remaining ?? 0) > 0)
-					.reduce(
-						(sum, d) =>
-							sum + this.value(d.item_id) * ((d.richness ?? 50) / 100),
-						0,
-					) /
-				(1 + this.hops(poi.systemId));
-			if (score > 0 && (!best || score > best.score)) best = { poi, score };
-		}
-		if (best) return { kind: "mine", poi: best.poi };
+		// 1. Known belt with the best expected earnings (credits per hour).
+		const fit = this.economy.fitOf(
+			this.account,
+			miningPower(this.account, this.catalog),
+		);
+		const best = this.economy.best(fit);
+		if (best.poi) return { kind: "mine", poi: best.poi };
 
 		// 2. Unvisited or stale belts, nearest first.
 		const unknown = belts
@@ -168,6 +184,7 @@ export class MinerBot {
 			const r = await s.refuel({});
 			log.info(`refuelled (${r.delta?.details?.cost ?? "?"}cr)`);
 		}
+		await recordMarketPrices(this.account, this.memory);
 		await sellCargo(this.account, this.memory, this.catalog, this.keep);
 		// Hull first, so module upgrades are judged on the ship actually flown.
 		const pickup = await this.shipyard.service().catch((err) => {
@@ -177,7 +194,7 @@ export class MinerBot {
 		const shop = await applyUpgrades(
 			this.account,
 			this.catalog,
-			this.perf,
+			this.economy,
 			this.keep,
 			shops,
 		);
@@ -197,6 +214,13 @@ export class MinerBot {
 		}
 	}
 
+	/** Cargo quantities by item. */
+	private cargoCounts(): Map<string, number> {
+		return new Map(
+			(this.account.cargo ?? []).map((c) => [c.item_id, c.quantity]),
+		);
+	}
+
 	/** Mine at the current POI until the hold is full or the deposit gives out. */
 	private async mineHere(): Promise<void> {
 		const poiId = this.account.location?.poi_id;
@@ -204,7 +228,7 @@ export class MinerBot {
 		const start = used();
 		const startedAt = Date.now();
 		const power = miningPower(this.account, this.catalog);
-		this.perf.mineStart();
+		const before = this.cargoCounts();
 		let misses = 0;
 		let exhausted = false;
 		while (!this.signal.aborted && !this.cargoFull) {
@@ -237,9 +261,25 @@ export class MinerBot {
 		// depleted; do not let it undo the exhausted mark.
 		if (!exhausted) observeDeposits(this.account, this.memory);
 		this.perf.mineEnd(used() - start, (Date.now() - startedAt) / 1000, power);
+
+		// Learn this belt's ore mix and report what the run is worth.
+		const mined: Record<string, number> = {};
+		let worth = 0;
+		for (const [id, n] of this.cargoCounts()) {
+			const d = n - (before.get(id) ?? 0);
+			if (d <= 0) continue;
+			mined[id] = d;
+			worth += d * this.economy.price(id);
+		}
+		if (poiId && Object.keys(mined).length)
+			this.memory.recordYield(poiId, mined);
 		const s = this.account.ship;
+		const mix = Object.entries(mined)
+			.sort((a, b) => b[1] - a[1])
+			.map(([id, n]) => `${n} ${id}`)
+			.join(", ");
 		log.info(
-			`mined ${used() - start} units (cargo ${s?.cargo_used}/${s?.cargo_capacity})`,
+			`mined ${used() - start} units${mix ? ` (${mix})` : ""}, worth ~${Math.round(worth)}cr (cargo ${s?.cargo_used}/${s?.cargo_capacity})`,
 		);
 	}
 

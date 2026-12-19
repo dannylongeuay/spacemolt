@@ -102,3 +102,23 @@ export async function lowestAsk(
 function itemName(catalog: Catalog, itemId: string): string {
 	return catalog.item(itemId)?.name ?? itemId;
 }
+
+/**
+ * Record the lowest ask for every item listed at the docked station, so ore
+ * is valued at current prices even before the bot has sold any.
+ */
+export async function recordMarketPrices(
+	account: Account,
+	memory: Memory,
+): Promise<void> {
+	if (!account.location?.docked_at) return;
+	const items =
+		(
+			await account.commands.spacemolt_market
+				.view_market({})
+				.catch(() => undefined)
+		)?.structuredContent?.items ?? [];
+	for (const i of items)
+		if (i.best_sell > 0 && i.sell_quantity > 0)
+			memory.recordPrice(i.item_id, i.best_sell);
+}

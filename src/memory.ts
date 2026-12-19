@@ -15,6 +15,11 @@ export interface PoiInfo {
 	deposits?: Deposit[];
 	/** Epoch ms when deposits were last observed. */
 	seenAt?: number;
+	/**
+	 * Units mined here per resource, with older runs decayed: the ore mix the
+	 * bot actually gets at this belt (with whatever filters it had fitted).
+	 */
+	yields?: Record<string, number>;
 }
 
 export interface SystemInfo {
@@ -71,6 +76,16 @@ export class Memory {
 			remaining: d.remaining,
 		}));
 		poi.seenAt = Date.now();
+	}
+
+	/** Add a mining run's output to the POI's ore mix, halving older runs. */
+	recordYield(poiId: string, mined: Record<string, number>): void {
+		const poi = this.data.pois[poiId];
+		if (!poi) return;
+		const mix: Record<string, number> = {};
+		for (const [id, n] of Object.entries(poi.yields ?? {})) mix[id] = n / 2;
+		for (const [id, n] of Object.entries(mined)) mix[id] = (mix[id] ?? 0) + n;
+		poi.yields = mix;
 	}
 
 	/** Mark a POI as currently not worth mining (depleted / too sparse). */

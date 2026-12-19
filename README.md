@@ -21,8 +21,11 @@ Uses [`@spacemolt/lib`](https://github.com/SpaceMolt/spacemolt-lib).
 
 `bun start` runs an autonomous loop for the first account your key owns:
 
-1. **Find ore**: picks the most valuable known asteroid belt within
-   `maxJumps` of `homeSystem`, only in `allowedEmpire` (policed) space. It
+1. **Find ore**: picks the known asteroid belt within `maxJumps` of
+   `homeSystem` (only in `allowedEmpire`, policed, space) with the best
+   expected credits per hour: measured mining speed and the belt's round trip
+   to a station, times the value of the ore mix actually mined there (priced
+   at the latest market asks, minus ores the fitted filters reject). It
    charts unknown systems and belts as it goes. Without a survey scanner, ore
    is only visible on arrival. What it learns is held in memory only; nothing
    is written to disk, so after a restart it re-charts nearby space.
@@ -31,18 +34,21 @@ Uses [`@spacemolt/lib`](https://github.com/SpaceMolt/spacemolt-lib).
    instantly when a bid is fair (≥ `fairBidRatio` of the lowest ask); the rest
    is listed as a sell order, undercutting the lowest ask.
 4. **Upgrade**: picks upgrades dynamically, never spending below
-   `creditReserve`. Every mining laser and cargo expander in the catalog is
-   valued by its estimated throughput gain (from the bot's measured mining
-   speed and trip time) per credit, priced at the cheapest charted station in
-   range. The best one that adds at least `upgradeMinGain` and passes the
+   `creditReserve`. Every mining laser, cargo expander and ore extraction
+   filter in the catalog is valued by the credits per hour it adds at the best
+   belt in range, priced at the cheapest charted station in range. Filters
+   (e.g. a magnetic ore separator, which skips iron) make each mining cycle
+   take a more valuable ore at the same belt. The best one that adds at least
+   `upgradeMinGain`, pays for itself within `maxPaybackHours` and passes the
    server's fit check (CPU, power, slots) is bought, making one trip to
    another station if needed. Replaced modules are sold. Mining power sums
    across fitted lasers, so a spare slot can take another laser.
 5. **Hulls**: at a station with a shipyard, it quotes bare hulls of
    `allowedEmpire` (or neutral) classes its Piloting skill allows, valued by
-   the mining power and cargo they could carry, and commissions the best
-   affordable one that adds at least `hullMinGain`. The build runs while it
-   mines; once built it flies there, moves its modules across (uninstall ->
+   the credits per hour they would earn with the mining power and cargo they
+   could carry, and commissions the best affordable one that adds at least
+   `hullMinGain` and pays back within `maxPaybackHours`. The build runs while
+   it mines; once built it flies there, moves its modules across (uninstall ->
    `switch_ship` -> withdraw from storage -> install) and leaves the old ship
    stored at that station.
 

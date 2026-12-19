@@ -1,0 +1,111 @@
+import type { Account } from "@spacemolt/lib";
+import type { Memory, PoiInfo } from "./memory.ts";
+import type { Perf } from "./perf.ts";
+import type { Catalog } from "./trade.ts";
+
+/** What a ship fit means for earnings. */
+export interface Fit {
+	cargo: number;
+	power: number;
+	/** Resources the fitted extraction filters reject. */
+	filters: Set<string>;
+}
+
+/** Fixed time per trip for undocking, docking and selling. */
+const DOCK_SECS = 120;
+/** Time per jump between systems (seen in the logs: ~70 s). */
+const JUMP_SECS = 70;
+
+/** Resources an extraction filter module rejects ("filter_iron_ore" -> iron_ore). */
+export function filteredBy(special: unknown): string[] {
+	return String(special ?? "")
+		.split(",")
+		.map((s) => s.trim())
+		.filter((s) => s.startsWith("filter_"))
+		.map((s) => s.slice("filter_".length));
+}
+
+/**
+ * Credits per hour at a belt: units per hour (measured mining speed, the
+ * belt's round trip to a station) times the value of a unit there (the ore
+ * mix the bot gets, priced at the latest market asks, minus filtered ores).
+ */
+export class Economy {
+	constructor(
+		private readonly memory: Memory,
+		private readonly catalog: Catalog,
+		private readonly perf: Perf,
+		/** Belts in range worth considering. */
+		private readonly belts: () => PoiInfo[],
+		/** Jumps from a belt's system to where the bot sells. */
+		private readonly hopsToSell: (poi: PoiInfo) => number,
+	) {}
+
+	/** Credits per unit: latest lowest ask seen, else catalog value. */
+	price(itemId: string): number {
+		return (
+			this.memory.price(itemId) ?? this.catalog.item(itemId)?.base_value ?? 1
+		);
+	}
+
+	/** The current ship's fit. */
+	fitOf(account: Account, power: number): Fit {
+		const filters = new Set<string>();
+		for (const m of (account.state.modules ?? []) as { type_id: string }[])
+			for (const r of filteredBy(
+				(this.catalog.item(m.type_id) as { special?: unknown } | undefined)
+					?.special,
+			))
+				filters.add(r);
+		return { cargo: account.ship?.cargo_capacity ?? 0, power, filters };
+	}
+
+	/**
+	 * Expected credits per unit mined at a belt with these filters. Uses the
+	 * ore mix actually mined there when known, else the deposits seen (weighted
+	 * by richness). Depleted deposits and filtered ores are left out; 0 when
+	 * nothing is left.
+	 */
+	valuePerUnit(poi: PoiInfo, filters: Set<string>): number {
+		const left = new Set(
+			(poi.deposits ?? [])
+				.filter((d) => d.remaining === -1 || (d.remaining ?? 0) > 0)
+				.map((d) => d.item_id),
+		);
+		const weights: [string, number][] = poi.yields
+			? Object.entries(poi.yields)
+			: (poi.deposits ?? []).map((d) => [d.item_id, d.richness ?? 50]);
+		let units = 0;
+		let value = 0;
+		for (const [id, w] of weights) {
+			if (w <= 0 || filters.has(id) || (poi.deposits && !left.has(id)))
+				continue;
+			units += w;
+			value += w * this.price(id);
+		}
+		return units > 0 ? value / units : 0;
+	}
+
+	overheadSecs(poi: PoiInfo): number {
+		return DOCK_SECS + 2 * JUMP_SECS * this.hopsToSell(poi);
+	}
+
+	/** Credits per hour mining this belt with this fit. */
+	rate(fit: Fit, poi: PoiInfo): number {
+		const vpu = this.valuePerUnit(poi, fit.filters);
+		if (vpu <= 0) return 0;
+		return (
+			this.perf.unitsPerHour(fit.cargo, fit.power, this.overheadSecs(poi)) * vpu
+		);
+	}
+
+	/** The best belt in range for this fit, and its credits per hour. */
+	best(fit: Fit): { poi?: PoiInfo; cph: number } {
+		let best: { poi?: PoiInfo; cph: number } = { cph: 0 };
+		for (const poi of this.belts()) {
+			const cph = this.rate(fit, poi);
+			if (cph > best.cph) best = { poi, cph };
+		}
+		return best;
+	}
+}

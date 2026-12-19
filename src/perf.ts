@@ -1,64 +1,50 @@
 /**
- * Measured mining performance, used to judge what an upgrade is worth.
+ * Measured mining speed, used to estimate earnings at a belt and what an
+ * upgrade is worth.
  *
- * Throughput model, units per second: C / (C * secsPerUnit(P) + T), with C the
- * cargo capacity, P the mining power, and T the time per trip spent off the
- * belt (travel, docking, selling). Mining time per unit is assumed to scale
- * as 1/P.
+ * Units per hour for a trip: C / (C * secsPerUnit(P) + T), with C the cargo
+ * capacity, P the mining power and T the time per trip spent off the belt
+ * (travel, docking, selling; see Economy).
+ *
+ * Mining speed is measured per mining power. Yield is not proportional to
+ * power (going 12 -> 22 mined ~5x faster per unit), so an unmeasured power is
+ * estimated from the nearest measured one, scaled by power.
  */
 
-/** Until measured: ~165 units in ~30 min at power 12 (seen in the logs). */
-const DEFAULT_SECS_PER_UNIT_TIMES_POWER = 130;
-/** Until measured: ~5.5 min from a full hold back to the belt. */
-const DEFAULT_OVERHEAD_SECS = 330;
-/** Gaps longer than this between mining runs (exploring, idling) aren't trips. */
-const MAX_OVERHEAD_SECS = 30 * 60;
+/** Until measured: ~2 s/unit at power 22 (seen in the logs). */
+const DEFAULT_SECS_PER_UNIT_TIMES_POWER = 44;
 /** Mining runs shorter than this are too noisy to learn from. */
 const MIN_UNITS = 20;
 const SMOOTHING = 0.3;
 
 export class Perf {
-	/** Seconds per unit, times the mining power it was measured at. */
-	private spuTimesPower?: number;
-	private overhead?: number;
-	private lastMineEnd?: number;
-
-	/** Call when a mining run starts. */
-	mineStart(): void {
-		if (this.lastMineEnd !== undefined) {
-			const gap = (Date.now() - this.lastMineEnd) / 1000;
-			if (gap <= MAX_OVERHEAD_SECS) this.overhead = ema(this.overhead, gap);
-		}
-		this.lastMineEnd = undefined;
-	}
+	/** Mining power -> seconds per unit (smoothed). */
+	private readonly spu = new Map<number, number>();
 
 	/** Call when a mining run ends. */
 	mineEnd(units: number, secs: number, power: number): void {
-		this.lastMineEnd = Date.now();
 		if (units < MIN_UNITS || power <= 0) return;
-		this.spuTimesPower = ema(this.spuTimesPower, (secs / units) * power);
+		const x = secs / units;
+		const prev = this.spu.get(power);
+		this.spu.set(power, prev === undefined ? x : prev + SMOOTHING * (x - prev));
 	}
 
 	secsPerUnit(power: number): number {
-		return (
-			(this.spuTimesPower ?? DEFAULT_SECS_PER_UNIT_TIMES_POWER) /
-			Math.max(power, 1)
-		);
+		const p = Math.max(power, 1);
+		const known = this.spu.get(p);
+		if (known !== undefined) return known;
+		// Nearest measured power, scaled; else the default.
+		let near: [number, number] | undefined;
+		for (const [kp, s] of this.spu)
+			if (!near || Math.abs(kp - p) < Math.abs(near[0] - p)) near = [kp, s];
+		return near
+			? (near[1] * near[0]) / p
+			: DEFAULT_SECS_PER_UNIT_TIMES_POWER / p;
 	}
 
-	overheadSecs(): number {
-		return this.overhead ?? DEFAULT_OVERHEAD_SECS;
-	}
-
-	/** Units mined and delivered per hour with this cargo capacity and power. */
-	unitsPerHour(cargo: number, power: number): number {
+	/** Units mined and delivered per hour, given the off-belt time per trip. */
+	unitsPerHour(cargo: number, power: number, overheadSecs: number): number {
 		if (cargo <= 0 || power <= 0) return 0;
-		return (
-			(3600 * cargo) / (cargo * this.secsPerUnit(power) + this.overheadSecs())
-		);
+		return (3600 * cargo) / (cargo * this.secsPerUnit(power) + overheadSecs);
 	}
-}
-
-function ema(prev: number | undefined, x: number): number {
-	return prev === undefined ? x : prev + SMOOTHING * (x - prev);
 }

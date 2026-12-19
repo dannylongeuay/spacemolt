@@ -1,12 +1,13 @@
 import type { Account } from "@spacemolt/lib";
 import { config } from "./config.ts";
+import type { Economy } from "./economy.ts";
 import { log } from "./log.ts";
 import type { Memory, PoiInfo } from "./memory.ts";
-import type { Perf } from "./perf.ts";
 import type { Catalog } from "./trade.ts";
 import {
 	type FittedModule,
 	fitted,
+	isOreFilter,
 	type ModuleStats,
 	miningPower,
 	stats,
@@ -75,7 +76,7 @@ export class Shipyard {
 		private readonly account: Account,
 		private readonly catalog: Catalog,
 		private readonly memory: Memory,
-		private readonly perf: Perf,
+		private readonly economy: Economy,
 	) {}
 
 	private get cmd() {
@@ -88,11 +89,12 @@ export class Shipyard {
 			: undefined;
 	}
 
-	/** Fitted modules worth moving to a new hull: usable lasers and expanders. */
+	/** Fitted modules worth moving to a new hull: lasers, expanders, ore filters. */
 	private transferable(): FittedModule[] {
-		return fitted(this.account).filter((m) =>
-			usable(stats(this.catalog, m.type_id)),
-		);
+		return fitted(this.account).filter((m) => {
+			const st = stats(this.catalog, m.type_id);
+			return usable(st) || isOreFilter(st);
+		});
 	}
 
 	/**
@@ -212,8 +214,11 @@ export class Shipyard {
 				cargo: Math.floor((c.cargo_capacity + bonus) * cargoFactor),
 			};
 		};
-		const now = potential(current);
-		const base = this.perf.unitsPerHour(now.cargo, Math.max(now.power, 1));
+		// Credits per hour at the best known belt, keeping the current filters.
+		const filters = this.economy.fitOf(this.account, mining).filters;
+		const cph = (pot: { cargo: number; power: number }) =>
+			this.economy.best({ ...pot, filters }).cph;
+		const base = cph(potential(current));
 		if (base <= 0) return;
 
 		const options = (this.catalog.ships as readonly ShipClassStats[])
@@ -228,18 +233,15 @@ export class Shipyard {
 			)
 			.map((c) => {
 				const pot = potential(c);
-				return {
-					cls: c,
-					...pot,
-					gain: this.perf.unitsPerHour(pot.cargo, pot.power) / base - 1,
-				};
+				const extra = cph(pot) - base;
+				return { cls: c, ...pot, extra, gain: extra / base };
 			})
 			.filter((o) => o.gain >= config.hullMinGain)
 			.sort((x, y) => y.gain - x.gain)
 			.slice(0, MAX_QUOTES);
 		if (!options.length) {
 			logChanged(
-				`no hull adds ${Math.round(config.hullMinGain * 100)}% throughput (piloting ${piloting})`,
+				`no hull adds ${Math.round(config.hullMinGain * 100)}% earnings (piloting ${piloting})`,
 			);
 			return;
 		}
@@ -248,6 +250,7 @@ export class Shipyard {
 			| {
 					id: string;
 					gain: number;
+					extra: number;
 					cargo: number;
 					power: number;
 					price: number;
@@ -272,12 +275,20 @@ export class Shipyard {
 				refused.push(`${o.cls.id}: costs ${price}cr`);
 				continue;
 			}
-			// Rank by gain per credit, counting the lasers still to buy.
+			// Counting the lasers still to buy, it must pay back in time.
 			const cost = price + o.extraCost;
-			if (!best || o.gain / cost > best.gain / best.cost)
+			if (cost > o.extra * config.maxPaybackHours) {
+				refused.push(
+					`${o.cls.id}: ${cost}cr for +${Math.round(o.extra)}cr/h doesn't pay back in ${config.maxPaybackHours}h`,
+				);
+				continue;
+			}
+			// Rank by extra credits per hour per credit.
+			if (!best || o.extra / cost > best.extra / best.cost)
 				best = {
 					id: o.cls.id,
 					gain: o.gain,
+					extra: o.extra,
 					cargo: o.cargo,
 					power: o.power,
 					price,
@@ -294,7 +305,7 @@ export class Shipyard {
 			bare_hull: true,
 		});
 		log.info(
-			`commissioned ${best.id} (cargo ~${best.cargo}, mining power up to ${best.power}, +${Math.round(best.gain * 100)}% throughput) for ${res.delta?.details?.credits_paid ?? best.price}cr, status ${res.delta?.details?.status ?? "?"}`,
+			`commissioned ${best.id} (cargo ~${best.cargo}, mining power up to ${best.power}, +${Math.round(best.extra)}cr/h, +${Math.round(best.gain * 100)}%) for ${res.delta?.details?.credits_paid ?? best.price}cr, status ${res.delta?.details?.status ?? "?"}`,
 		);
 	}
 

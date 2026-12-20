@@ -136,6 +136,13 @@ keeps `smugglerOpenSlots` (2) slots free for the next smuggling job.
 Black-market orders, creature-part requests and other one-off offers carry
 no `template_id`; every player accepts those by `mission_id` (`id`), which
 is the only way the server finds them.
+When the server refuses a job for a missing skill ("Smuggling missions require
+smuggling level 1"), that kind of job (the first two words of its id, e.g.
+`smuggling_black`) is skipped until the pilot has the level. Smuggling skill
+trains by selling items through unofficial market channels.
+
+The mission runner only accepts a delivery whose goods (not provided, not
+aboard) are sold at the station it is docked at for less than the reward.
 
 ## Mining/trading bot
 

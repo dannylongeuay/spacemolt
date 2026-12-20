@@ -107,6 +107,16 @@ export class MissionBot {
 	private fixer: Fixer = { debt: 0, available: 0 };
 	/** Courier runs whose cargo the fixer provided, by mission id (this run). */
 	private readonly couriers = new Set<string>();
+	/**
+	 * Skill levels the server demanded, by kind of job (see `kindOf`): those
+	 * jobs are skipped until the pilot has the level.
+	 */
+	private readonly skillGates = new Map<
+		string,
+		{ skill: string; level: number }
+	>();
+	/** Skill levels as of the last board read (only read once a gate exists). */
+	private skills = new Map<string, number>();
 
 	constructor(
 		private readonly account: Account,
@@ -149,6 +159,15 @@ export class MissionBot {
 
 	private isSmuggling(m: { type: string }): boolean {
 		return /smuggl/i.test(m.type);
+	}
+
+	/**
+	 * Kind of job, for skill gates: the first two words of the mission id,
+	 * e.g. "smuggling_black" for every black-market order whatever its station
+	 * or goods ("smuggling_black_central_nexus_hot_cell~...").
+	 */
+	private kindOf(m: { mission_id: string }): string {
+		return (m.mission_id.split("~")[0] ?? "").split("_").slice(0, 2).join("_");
 	}
 
 	private isContraband(itemId: string): boolean {
@@ -249,6 +268,9 @@ export class MissionBot {
 	private async rejectReason(offer: Offer): Promise<string | undefined> {
 		if (this.skip.has(offer.template_id ?? offer.mission_id))
 			return "given up before";
+		const gate = this.skillGates.get(this.kindOf(offer));
+		if (gate && (this.skills.get(gate.skill) ?? 0) < gate.level)
+			return `needs ${gate.skill} ${gate.level}`;
 		// A smuggler takes smuggling jobs by its own rules, and other jobs (its
 		// fallback work) by the mission runner's.
 		const smuggling = this.smuggler && this.isSmuggling(offer);
@@ -310,6 +332,8 @@ export class MissionBot {
 		// Provided goods also take cargo space.
 		for (const q of Object.values(offer.provided_items ?? {})) units += q;
 		if (units > this.freeCargo()) return `needs ${units} cargo space`;
+		const unsourced = await this.unsourced(offer);
+		if (unsourced) return unsourced;
 		if (this.smuggler) {
 			// Contraband it would carry: provided, or bought for the order.
 			const goods: Record<string, number> = { ...offer.provided_items };
@@ -435,6 +459,8 @@ export class MissionBot {
 		id: string,
 		why: string,
 		instance = false,
+		/** Kind of job (see `kindOf`), to remember a skill it turns out to need. */
+		kind?: string,
 	): Promise<string | undefined> {
 		try {
 			const r = (
@@ -448,6 +474,16 @@ export class MissionBot {
 			log.info(
 				`could not accept ${id}: ${err instanceof Error ? err.message : err}`,
 			);
+			const need = /require[sd]? (\w+) level (\d+)/i.exec(
+				err instanceof Error ? err.message : String(err),
+			);
+			if (kind && need?.[1] && need[2]) {
+				const gate = { skill: need[1].toLowerCase(), level: Number(need[2]) };
+				this.skillGates.set(kind, gate);
+				log.info(
+					`skipping "${kind}" jobs until ${gate.skill} reaches level ${gate.level}`,
+				);
+			}
 			this.skip.add(id);
 			return undefined;
 		}
@@ -672,6 +708,7 @@ export class MissionBot {
 			log.info(`no mission board: ${err instanceof Error ? err.message : err}`);
 			return 0;
 		}
+		if (this.skillGates.size) await this.readSkills();
 		const route = this.activeSystems(missions.active);
 		const doable: { offer: Offer; score: number }[] = [];
 		const skipped = new Map<string, number>();
@@ -715,6 +752,7 @@ export class MissionBot {
 				id,
 				`${offer.rewards.credits}cr, ${offer.type}${liability ? `, ${liability}cr liability` : ""}`,
 				!offer.template_id,
+				this.kindOf(offer),
 			);
 			if (!missionId) continue;
 			taken++;
@@ -725,6 +763,47 @@ export class MissionBot {
 			}
 		}
 		return taken;
+	}
+
+	/** Refresh skill levels (for skill-gated kinds of job). */
+	private async readSkills(): Promise<void> {
+		const sc = (await this.s.get_skills().catch(() => undefined))
+			?.structuredContent as
+			| { skills?: Record<string, { level?: number }> }
+			| undefined;
+		for (const [id, s] of Object.entries(sc?.skills ?? {}))
+			this.skills.set(id, s.level ?? 0);
+	}
+
+	/**
+	 * Why a delivery can't be stocked here, or undefined if it can: goods it
+	 * needs that it neither provides nor finds aboard must be for sale at this
+	 * station for less than the reward, leaving the reserve. (Unsourceable
+	 * deliveries were otherwise accepted and dropped again at once.)
+	 */
+	private async unsourced(offer: Offer): Promise<string | undefined> {
+		if (offer.provided_items || !this.dockedBase) return undefined;
+		const need = new Map<string, number>();
+		for (const o of offer.objectives ?? []) {
+			if (!o.item_id || !o.target_base_id) continue;
+			need.set(o.item_id, (need.get(o.item_id) ?? 0) + (o.quantity ?? 0));
+		}
+		let cost = 0;
+		for (const [item, qty] of need) {
+			const n = qty - this.inCargo(item);
+			if (n <= 0) continue;
+			const est = (
+				await this.account.commands.spacemolt_market
+					.estimate_purchase({ item_id: item, quantity: n })
+					.catch(() => undefined)
+			)?.structuredContent;
+			if (!est || est.unfilled > 0) return "goods not sold here";
+			cost += est.total_cost;
+		}
+		if (cost >= offer.rewards.credits) return "goods cost more than it pays";
+		if ((this.account.credits ?? 0) - cost < config.creditReserve)
+			return "can't afford its goods";
+		return undefined;
 	}
 
 	/** The nearest unfinished objective's destination. */

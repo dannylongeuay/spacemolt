@@ -670,7 +670,7 @@ export class CombatBot {
 		if (
 			quarry.kind === "creature" &&
 			(outcome === "escaped" ||
-				(outcome === "unclear" && !(await this.killedHere(quarry.name))))
+				(outcome === "unclear" && (await this.outran(quarry.creature))))
 		) {
 			this.elusive.set(
 				norm(quarry.creature.species),
@@ -800,6 +800,21 @@ export class CombatBot {
 		// The battle vanished with the enemy last seen alive: a kill between
 		// two reads, or it fled (the caller looks for a wreck).
 		return enemiesLeft ? "unclear" : "won";
+	}
+
+	/**
+	 * After a battle that ended with the creature last seen alive: did it get
+	 * away? Creatures often break off and stay put, wounded: that's no escape
+	 * while the fight made progress (it gets attacked again). It got away if
+	 * it left without a wreck, or is still here unhurt.
+	 */
+	private async outran(c: Creature): Promise<boolean> {
+		const nearby = (await this.s.get_nearby().catch(() => undefined))
+			?.structuredContent;
+		if (!nearby) return false;
+		const still = nearby.creatures.find((n) => n.creature_id === c.creature_id);
+		if (still) return still.hull >= c.hull;
+		return !(await this.killedHere(c.name));
 	}
 
 	/** Whether a wreck of its kill by this name lies here. */

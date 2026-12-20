@@ -63,6 +63,8 @@ export const config = {
 	 * in range when it hasn't been read for this long.
 	 */
 	contractTourMs: 30 * 60 * 1000,
+	/** Leave a POI that wasn't where it was charted (it moves) out this long. */
+	poiGoneMs: 60 * 60 * 1000,
 	/** Re-read a station's mission board at most this often. */
 	boardRefreshMs: 10 * 60 * 1000,
 	/**

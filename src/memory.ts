@@ -62,6 +62,8 @@ export class Memory {
 	private readonly boardReads = new Map<string, number>();
 	/** Stations that refused this player docking (e.g. faction outposts). */
 	private readonly noDock = new Set<string>();
+	/** POIs found missing from where they were charted, until when. */
+	private readonly gone = new Map<string, number>();
 	private store?: Persistence;
 	/** Pending background writes, chained so they apply in order. */
 	private writes: Promise<void> = Promise.resolve();
@@ -122,8 +124,20 @@ export class Memory {
 		return this.data.pois[id];
 	}
 
+	/** Known POIs, less ones found missing lately (see `markGone`). */
 	pois(): PoiInfo[] {
-		return Object.values(this.data.pois);
+		const now = Date.now();
+		return Object.values(this.data.pois).filter(
+			(p) => (this.gone.get(p.id) ?? 0) <= now,
+		);
+	}
+
+	/**
+	 * A POI wasn't where it was charted (a mobile station that moved on):
+	 * leave it out for `ms`, or until a system chart shows it again.
+	 */
+	markGone(poiId: string, ms: number): void {
+		this.gone.set(poiId, Date.now() + ms);
 	}
 
 	recordSystem(
@@ -131,8 +145,10 @@ export class Memory {
 		pois: Omit<PoiInfo, "deposits" | "seenAt" | "yields">[],
 	): void {
 		this.data.systems[sys.id] = sys;
-		for (const p of pois)
+		for (const p of pois) {
 			this.data.pois[p.id] = { ...this.data.pois[p.id], ...p };
+			this.gone.delete(p.id);
+		}
 		this.enqueue(async (s) => {
 			for (const p of pois) await s.savePoiMeta(p);
 			await s.saveSystem(sys);

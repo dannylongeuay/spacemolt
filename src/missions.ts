@@ -229,6 +229,11 @@ export class MissionBot {
 			.reduce((n, c) => n + c.quantity, 0);
 	}
 
+	/** Cargo space one unit of an item takes (modules take several). */
+	private sizeOf(itemId: string): number {
+		return this.catalog.item(itemId)?.size ?? 1;
+	}
+
 	/** Goods aboard not already promised to an accepted mission. */
 	private spareInCargo(itemId: string): number {
 		return Math.max(0, this.inCargo(itemId) - (this.reserved.get(itemId) ?? 0));
@@ -249,7 +254,7 @@ export class MissionBot {
 			if (qty <= 0) continue;
 			const aboard = Math.min(this.spareInCargo(item), qty);
 			this.reserved.set(item, (this.reserved.get(item) ?? 0) + aboard);
-			this.pendingCargo += qty - aboard;
+			this.pendingCargo += (qty - aboard) * this.sizeOf(item);
 		}
 	}
 
@@ -371,7 +376,9 @@ export class MissionBot {
 			const dest = this.destOf(o);
 			// Goods already aboard (e.g. left from an earlier run) need no room.
 			if (o.item_id)
-				units += Math.max(0, (o.quantity ?? 0) - this.spareInCargo(o.item_id));
+				units +=
+					Math.max(0, (o.quantity ?? 0) - this.spareInCargo(o.item_id)) *
+					this.sizeOf(o.item_id);
 			// Goods are delivered to a station; anything else needs a system.
 			if (o.item_id && !dest.baseId)
 				return `objective ${o.type} has no target station`;
@@ -384,7 +391,8 @@ export class MissionBot {
 			farthest = Math.max(farthest, n);
 		}
 		// Provided goods also take cargo space.
-		for (const q of Object.values(offer.provided_items ?? {})) units += q;
+		for (const [item, q] of Object.entries(offer.provided_items ?? {}))
+			units += q * this.sizeOf(item);
 		if (units > this.freeCargo() - this.pendingCargo)
 			return `needs ${units} cargo space`;
 		const goods = await this.goodsCost(offer);
@@ -723,9 +731,9 @@ export class MissionBot {
 				const need = want - aboard;
 				if (need <= 0) continue;
 				let ok = false;
-				if (need > this.freeCargo())
+				if (need * this.sizeOf(o.item_id) > this.freeCargo())
 					log.info(
-						`no room for ${need} ${o.item_id} (${this.freeCargo()} free)`,
+						`no room for ${need} ${o.item_id} (size ${this.sizeOf(o.item_id)} each, ${this.freeCargo()} free)`,
 					);
 				else
 					try {
@@ -859,8 +867,8 @@ export class MissionBot {
 			taken++;
 			this.reserve(this.goodsOf(offer.objectives ?? []));
 			if (offer.provided_items)
-				for (const q of Object.values(offer.provided_items))
-					this.pendingCargo += q;
+				for (const [item, q] of Object.entries(offer.provided_items))
+					this.pendingCargo += q * this.sizeOf(item);
 			if (typeof cost === "number") this.pendingCost += cost;
 			if (fallback) fallbackRoom--;
 			if (offer.provided_items) {
@@ -1051,6 +1059,19 @@ export class MissionBot {
 		return best?.poi;
 	}
 
+	/** Nearest known station it may dock at, in policed space. */
+	private async nearestStation(): Promise<PoiInfo | undefined> {
+		let best: { poi: PoiInfo; n: number } | undefined;
+		for (const poi of this.memory.pois()) {
+			if (!poi.baseId || !this.memory.canDock(poi.baseId)) continue;
+			const n = await this.jumps(poi.systemId);
+			if (n === null || (best && n >= best.n)) continue;
+			if (!(await this.empireOf(poi.systemId))) continue;
+			best = { poi, n };
+		}
+		return best?.poi;
+	}
+
 	private async dockHere(): Promise<boolean> {
 		if (this.dockedBase) return true;
 		const here = this.here;
@@ -1058,7 +1079,8 @@ export class MissionBot {
 			await chartCurrentSystem(this.account, this.memory);
 		const station =
 			(here && this.memory.stationsIn(here)[0]) ||
-			this.memory.stationsIn(this.home)[0];
+			this.memory.stationsIn(this.home)[0] ||
+			(await this.nearestStation());
 		if (!station) return false;
 		await goToPoi(this.account, this.memory, station.id);
 		await dockAt(this.account, this.memory, station);

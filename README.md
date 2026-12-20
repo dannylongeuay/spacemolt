@@ -118,8 +118,9 @@ booster and repair kits, then:
    stays at the belt while there is quarry, returning to dock below
    `combatRepairBelow` hull, with a full hold or a finished job.
    A target it can't bring into reach within `combatChaseMs`, or one that
-   leaves the battle alive (no wreck), has got away: it breaks off and leaves
-   that species alone for `elusiveMs`.
+   leaves the battle alive (no wreck) or stays unhurt, has got away: it
+   breaks off and leaves that species alone for `elusiveMs`. A creature that
+   breaks off wounded and stays is simply attacked again.
 
 ## Smuggler
 
@@ -153,11 +154,16 @@ trains by selling items through unofficial market channels.
 
 The mission runner only accepts a delivery whose goods (not provided, not
 aboard) are sold at the station it is docked at for less than the reward.
-Jobs taken from one board are judged together: cargo room and the cost of
+Cargo room counts each item's size (modules take several units: an ore
+hopper takes 5). Jobs taken from one board are judged together: cargo room and the cost of
 goods add up across them, and goods aboard count toward one job only, both
 when buying and when handing in. Goods with a catalog value of at least
 `bidFloorValue` are never sold into bids paying under `bidFloorShare` of it:
 they're listed instead.
+
+A POI that isn't where it was charted (mobile stations move between systems)
+is left out for `poiGoneMs` or until a chart shows it again; with no station
+left in the system or at home, it docks at the nearest known one.
 
 After `dryTourBoards` (6) boards in a row with nothing doable, the tour is
 dry: it charts unknown systems up to `roamJumps` (3) beyond its range first,

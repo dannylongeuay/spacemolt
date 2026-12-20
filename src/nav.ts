@@ -1,4 +1,5 @@
 import type { Account } from "@spacemolt/lib";
+import { config } from "./config.ts";
 import { log } from "./log.ts";
 import type { Memory, PoiInfo } from "./memory.ts";
 
@@ -74,7 +75,20 @@ export async function goToPoi(
 	if (account.location?.poi_id === poiId) return;
 	await ensureUndocked(account);
 	log.info(`travelling to ${poi?.name ?? poiId}`);
-	await account.commands.spacemolt.travel({ id: poiId });
+	try {
+		await account.commands.spacemolt.travel({ id: poiId });
+	} catch (err) {
+		// A mobile station moves between systems: stop picking it here until
+		// a chart shows where it went.
+		if ((err as { code?: string }).code === "invalid_poi") {
+			memory.markGone(poiId, config.poiGoneMs);
+			const msg = err instanceof Error ? err.message : String(err);
+			throw new Error(
+				`${poi?.name ?? poiId} isn't here (${msg}); leaving it out for now`,
+			);
+		}
+		throw err;
+	}
 }
 
 /** Dock at a station: in the current system if there is one, else at home. */

@@ -80,12 +80,14 @@ interface Destination {
  * skipped; a delivery's goods are bought at the station it was accepted at
  * when the mission does not provide them.
  *
- * As a smuggler (role "smuggler") it takes only smuggling jobs instead:
+ * As a smuggler (role "smuggler") it takes smuggling jobs first:
  * courier runs, whose contraband the fixer lends against a shared allowance,
  * and black-market orders, whose goods it must source. A courier run is never
  * abandoned while its cargo is aboard (lost cargo becomes fixer debt), only
  * jobs whose customs fine it could pay if caught are taken, and fixer debt is
- * repaid when it can afford to.
+ * repaid when it can afford to. With no smuggling job to take, it does
+ * ordinary deliveries and visits as fallback work, keeping
+ * `smugglerOpenSlots` mission slots free for smuggling jobs.
  */
 export class MissionBot {
 	private readonly home: string;
@@ -143,6 +145,10 @@ export class MissionBot {
 			this.isMarketJob(m) ||
 			(objs.length > 0 && objs.every((o) => VISIT_OBJECTIVE.test(o.type)))
 		);
+	}
+
+	private isSmuggling(m: { type: string }): boolean {
+		return /smuggl/i.test(m.type);
 	}
 
 	private isContraband(itemId: string): boolean {
@@ -243,6 +249,9 @@ export class MissionBot {
 	private async rejectReason(offer: Offer): Promise<string | undefined> {
 		if (this.skip.has(offer.template_id ?? offer.mission_id))
 			return "given up before";
+		// A smuggler takes smuggling jobs by its own rules, and other jobs (its
+		// fallback work) by the mission runner's.
+		const smuggling = this.smuggler && this.isSmuggling(offer);
 		if (this.mode === "starter") {
 			if (!this.isStarterJob(offer)) return "not a starter job";
 			if (offer.required_modules?.length)
@@ -260,13 +269,14 @@ export class MissionBot {
 			const objs = offer.objectives ?? [];
 			const other = objs.find((o) => !EXPLORE_OBJECTIVE.test(o.type));
 			if (other) return `objective ${other.type}`;
-		} else if (this.smuggler) {
-			if (!/smuggl/i.test(offer.type)) return "not smuggling";
-		} else if (UNSUPPORTED.test(offer.type) || UNSUPPORTED.test(offer.title))
+		} else if (
+			!smuggling &&
+			(UNSUPPORTED.test(offer.type) || UNSUPPORTED.test(offer.title))
+		)
 			return `type ${offer.type}`;
 		if (offer.community) return "community";
 		if (offer.cargo_liability) {
-			if (!this.smuggler) return "smuggling";
+			if (!smuggling) return "smuggling";
 			if (offer.cargo_liability > this.fixer.available)
 				return "liability over fixer allowance";
 		}
@@ -281,8 +291,7 @@ export class MissionBot {
 		let farthest = 0;
 		for (const o of objectives) {
 			if (o.target_player) return "targets a player";
-			if (!this.smuggler && UNSUPPORTED.test(o.type))
-				return `objective ${o.type}`;
+			if (!smuggling && UNSUPPORTED.test(o.type)) return `objective ${o.type}`;
 			const dest = this.destOf(o);
 			// Goods already aboard (e.g. left from an earlier run) need no room.
 			if (o.item_id)
@@ -417,13 +426,20 @@ export class MissionBot {
 	}
 
 	/**
-	 * Accept a mission by template or mission id. Returns the accepted
-	 * mission's id, or undefined if it was refused.
+	 * Accept a mission by template id, or by mission id for one-off offers
+	 * (`instance`: generated jobs like black-market orders and creature-part
+	 * requests carry no template id, and the server only finds them by `id`).
+	 * Returns the accepted mission's id, or undefined if it was refused.
 	 */
-	private async accept(id: string, why: string): Promise<string | undefined> {
+	private async accept(
+		id: string,
+		why: string,
+		instance = false,
+	): Promise<string | undefined> {
 		try {
-			const r = (await this.s.accept_mission({ template_id: id })).delta
-				?.details;
+			const r = (
+				await this.s.accept_mission(instance ? { id } : { template_id: id })
+			).delta?.details;
 			log.info(`accepted "${r?.title ?? id}" (${why})`);
 			if (r?.mission_id && this.dockedBase)
 				this.acceptedAt.set(r.mission_id, this.dockedBase);
@@ -669,7 +685,14 @@ export class MissionBot {
 			}
 			doable.push({ offer, score: await this.score(offer, route) });
 		}
-		doable.sort((a, b) => b.score - a.score);
+		// A smuggler takes smuggling jobs first; other jobs are fallback work.
+		doable.sort(
+			(a, b) =>
+				(this.smuggler
+					? Number(this.isSmuggling(b.offer)) -
+						Number(this.isSmuggling(a.offer))
+					: 0) || b.score - a.score,
+		);
 		const reasons = [...skipped]
 			.sort((a, b) => b[1] - a[1])
 			.map(([why, n]) => `${n} ${why}`)
@@ -678,8 +701,12 @@ export class MissionBot {
 			`board: ${offers.length} missions, ${doable.length} doable, ${free} slot(s) free${reasons ? ` (skipped: ${reasons})` : ""}`,
 		);
 		let taken = 0;
+		// Fallback work never fills the slots kept open for smuggling jobs.
+		let fallbackRoom = Math.max(0, free - config.smugglerOpenSlots);
 		for (const { offer } of doable) {
 			if (taken >= free) break;
+			const fallback = this.smuggler && !this.isSmuggling(offer);
+			if (fallback && fallbackRoom <= 0) continue;
 			// Each courier run takes its share of the fixer allowance.
 			const liability = offer.cargo_liability ?? 0;
 			if (liability > this.fixer.available) continue;
@@ -687,9 +714,11 @@ export class MissionBot {
 			const missionId = await this.accept(
 				id,
 				`${offer.rewards.credits}cr, ${offer.type}${liability ? `, ${liability}cr liability` : ""}`,
+				!offer.template_id,
 			);
 			if (!missionId) continue;
 			taken++;
+			if (fallback) fallbackRoom--;
 			if (offer.provided_items) {
 				this.couriers.add(missionId);
 				this.fixer.available -= liability;

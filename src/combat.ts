@@ -232,10 +232,16 @@ export class CombatBot {
 		return done;
 	}
 
-	private async accept(id: string, why: string): Promise<boolean> {
+	/** Accept by template id, or by mission id for one-off offers (`instance`). */
+	private async accept(
+		id: string,
+		why: string,
+		instance = false,
+	): Promise<boolean> {
 		try {
-			const r = (await this.s.accept_mission({ template_id: id })).delta
-				?.details;
+			const r = (
+				await this.s.accept_mission(instance ? { id } : { template_id: id })
+			).delta?.details;
 			log.info(`accepted "${r?.title ?? id}" (${why})`);
 			if (r?.mission_id && this.dockedBase)
 				this.acceptedAt.set(r.mission_id, this.dockedBase);
@@ -316,6 +322,7 @@ export class CombatBot {
 				await this.accept(
 					offer.template_id ?? offer.mission_id,
 					`${offer.rewards.credits}cr, ${offer.title}`,
+					!offer.template_id,
 				)
 			)
 				taken++;

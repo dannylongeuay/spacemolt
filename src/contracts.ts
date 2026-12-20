@@ -230,7 +230,10 @@ export class MiningContracts {
 		for (const o of picks) {
 			const id = o.template_id ?? o.mission_id;
 			try {
-				await this.s.accept_mission({ template_id: id });
+				// One-off offers have no template id: the server finds them by id.
+				await this.s.accept_mission(
+					o.template_id ? { template_id: id } : { id },
+				);
 				const what = (o.objectives ?? [])
 					.map((x) => `${x.quantity ?? "?"} ${x.item_id}`)
 					.join(", ");

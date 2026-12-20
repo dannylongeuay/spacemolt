@@ -113,7 +113,7 @@ booster and repair kits, then:
 
 ## Smuggler
 
-The mission runner with role `smuggler` takes only smuggling jobs:
+The mission runner with role `smuggler` takes smuggling jobs first:
 
 - **Courier runs** ("Quiet Delivery", "Border Job"): the fixer provides the
   contraband on accept, lent against a shared allowance (2,500cr to start,
@@ -128,6 +128,14 @@ The mission runner with role `smuggler` takes only smuggling jobs:
 Customs fine contraband at twice its value (`customsFineMultiplier`; every
 empire bans the same 8 items), so it only takes a job if it could pay the
 fine for everything it would carry: a fine it can't pay means 24h detention.
+
+**Fallback work**: smuggling jobs are scarce on some boards, so it fills
+slots with the mission runner's ordinary deliveries and visits, but always
+keeps `smugglerOpenSlots` (2) slots free for the next smuggling job.
+
+Black-market orders, creature-part requests and other one-off offers carry
+no `template_id`; every player accepts those by `mission_id` (`id`), which
+is the only way the server finds them.
 
 ## Mining/trading bot
 

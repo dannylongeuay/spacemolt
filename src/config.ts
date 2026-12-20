@@ -77,6 +77,12 @@ export const config = {
 	 * every empire): a smuggler only carries what it could pay the fine for.
 	 */
 	customsFineMultiplier: 2,
+	/**
+	 * Smuggler: with no smuggling job to take it does ordinary deliveries and
+	 * visits as fallback work, but keeps this many mission slots free for
+	 * smuggling jobs.
+	 */
+	smugglerOpenSlots: 2,
 
 	/** Hunter: re-check a hunting ground for quarry after this long. */
 	huntRecheckMs: 20 * 60 * 1000,

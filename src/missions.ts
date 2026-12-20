@@ -45,15 +45,19 @@ const UNSUPPORTED =
 
 /**
  * What the runner takes: "missions" (deliveries and visits), "smuggler"
- * (smuggling jobs only) or "starter" (while bootstrapping: market practice
- * and visit-only exploration jobs, nothing that needs capital or kit).
+ * (smuggling jobs only), "explorer" (exploration jobs: visits, docking
+ * circuits and, with a survey scanner, surveys; plus market practice) or
+ * "starter" (while bootstrapping: market practice and visit-only exploration
+ * jobs, nothing that needs capital or kit).
  */
-export type MissionMode = "missions" | "smuggler" | "starter";
+export type MissionMode = "missions" | "smuggler" | "explorer" | "starter";
 
 /** Objective types of the market-practice jobs: trade any N units here. */
 const MARKET_OBJECTIVE = /^(buy|sell)_item$/;
 /** Objective types a starter exploration job may have: just go places. */
 const VISIT_OBJECTIVE = /visit|dock_at_base/;
+/** Objective types an explorer flies: visits, docking and system surveys. */
+const EXPLORE_OBJECTIVE = /visit|dock_at_base|survey_system/;
 
 /** Shared fixer-network account: courier cargo is lent against it. */
 interface Fixer {
@@ -108,8 +112,9 @@ export class MissionBot {
 		private readonly memory: Memory,
 		private readonly catalog: Catalog,
 		private readonly signal: AbortSignal,
-		private readonly mode: MissionMode = profile.role === "smuggler"
-			? "smuggler"
+		private readonly mode: MissionMode = profile.role === "smuggler" ||
+		profile.role === "explorer"
+			? profile.role
 			: "missions",
 	) {
 		this.home = profile.homeSystem ?? account.location?.system_id ?? "unknown";
@@ -246,6 +251,15 @@ export class MissionBot {
 				return `pays ${offer.rewards.credits}cr`;
 			// Market practice needs no destination: it is done at any market.
 			if (this.isMarketJob(offer)) return undefined;
+		} else if (this.mode === "explorer") {
+			if (this.isMarketJob(offer))
+				return offer.rewards.credits < config.missionMinCredits
+					? `pays ${offer.rewards.credits}cr`
+					: undefined;
+			if (!/explor/i.test(offer.type)) return "not exploration";
+			const objs = offer.objectives ?? [];
+			const other = objs.find((o) => !EXPLORE_OBJECTIVE.test(o.type));
+			if (other) return `objective ${other.type}`;
 		} else if (this.smuggler) {
 			if (!/smuggl/i.test(offer.type)) return "not smuggling";
 		} else if (UNSUPPORTED.test(offer.type) || UNSUPPORTED.test(offer.title))
@@ -298,7 +312,11 @@ export class MissionBot {
 			if (fine > (this.account.credits ?? 0))
 				return `customs fine ${fine}cr unaffordable`;
 		}
-		if (offer.expires_in_ticks < farthest * config.missionTicksPerJump)
+		// 0 ticks means the offer never expires.
+		if (
+			offer.expires_in_ticks > 0 &&
+			offer.expires_in_ticks < farthest * config.missionTicksPerJump
+		)
 			return "not enough time";
 		return undefined;
 	}
@@ -800,7 +818,10 @@ export class MissionBot {
 		}
 		if (missions.active.length) {
 			// Unfinished objectives with nowhere known to go: try handing the
-			// mission in here, and drop it only if the server refuses.
+			// mission in here, and drop it only if the server refuses. Missions
+			// it keeps (mining, market practice, courier runs) don't hold it
+			// here: it goes on to look for more work below.
+			let handled = false;
 			for (const m of missions.active) {
 				if (m.objectives?.every((o) => o.completed)) continue;
 				// Mining contracts from bootstrapping finish when it mines again.
@@ -813,12 +834,13 @@ export class MissionBot {
 					log.info(`keeping "${m.title}": no route to its destination yet`);
 					continue;
 				}
+				handled = true;
 				if (await this.turnIn([{ ...m, percent_complete: 100 }])) continue;
 				log.info(`abandoning "${m.title}": no reachable objective`);
 				this.skip.add(m.template_id ?? m.mission_id);
 				await this.s.abandon_mission({ id: m.mission_id }).catch(() => {});
 			}
-			return true;
+			if (handled) return true;
 		}
 
 		// Nothing to do here: look at another board, else wait for this one.

@@ -21,7 +21,8 @@ Uses [`@spacemolt/lib`](https://github.com/SpaceMolt/spacemolt-lib).
 
 `bun start` plays every account your key owns that has a profile in
 `src/players.ts`, all at once; log lines are tagged with the player's name.
-A profile sets the role (`miner`, `missions` or `smuggler`), starting empire,
+A profile sets the role (`miner`, `missions`, `smuggler` or `explorer`),
+starting empire,
 home system and range (`maxJumps`). Goal: one player per starting empire.
 
 | Player | Empire   | Role     | Bootstraps to |
@@ -29,6 +30,7 @@ home system and range (`maxJumps`). Goal: one player per starting empire.
 | Dean   | Nebula   | miner    | -             |
 | Solo   | Solarian | missions | 5,000cr       |
 | Dupe   | Voidborn | smuggler | 3,000cr       |
+| Skip   | Outer Rim | explorer | -             |
 
 ### Bootstrap
 
@@ -70,6 +72,15 @@ Keeps its 5 mission slots full of contracts that point the same way:
 4. **Fly** to the nearest unfinished objective and dock there. With nothing
    doable, it checks the next known station's board in range, else charts the
    nearest uncharted policed system in range, else waits.
+
+## Explorer
+
+The mission runner with role `explorer` takes exploration jobs whose
+objectives are visits, docking circuits and (with a survey scanner fitted)
+system surveys, plus market practice; jobs that need wormholes or data
+recovery are skipped. Between jobs it reads other boards in range and charts
+uncharted policed systems, which also feeds the shared map the other players
+use. It needs no capital, so it doesn't bootstrap.
 
 ## Smuggler
 

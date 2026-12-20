@@ -2,7 +2,7 @@
  * Who plays what. Every account the Clerk key owns is run by the bot for its
  * role; an account without a profile here is skipped.
  */
-export type Role = "miner" | "missions" | "smuggler";
+export type Role = "miner" | "missions" | "smuggler" | "explorer";
 
 export interface Profile {
 	role: Role;
@@ -46,5 +46,17 @@ export const players: Record<string, Profile> = {
 		homeSystem: "nexus_prime",
 		maxJumps: 4,
 		bootstrapCredits: 3000,
+	},
+	/**
+	 * Outer Rim explorer: flies exploration jobs (visits and docking circuits
+	 * around the frontier) and charts uncharted systems between them. Needs
+	 * no capital, so it skips bootstrapping.
+	 */
+	Skip: {
+		role: "explorer",
+		empire: "outerrim",
+		homeSystem: "horizon",
+		maxJumps: 6,
+		bootstrapCredits: 0,
 	},
 };

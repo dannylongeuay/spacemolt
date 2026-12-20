@@ -43,6 +43,18 @@ type Progress = {
 const UNSUPPORTED =
 	/mining|(^|_)mine(_|$)|kill|bounty|patrol|combat|cull|hunt|pirate|smuggl|salvage|wreck|community|escort|rescue|distress/i;
 
+/**
+ * What the runner takes: "missions" (deliveries and visits), "smuggler"
+ * (smuggling jobs only) or "starter" (while bootstrapping: market practice
+ * and visit-only exploration jobs, nothing that needs capital or kit).
+ */
+export type MissionMode = "missions" | "smuggler" | "starter";
+
+/** Objective types of the market-practice jobs: trade any N units here. */
+const MARKET_OBJECTIVE = /^(buy|sell)_item$/;
+/** Objective types a starter exploration job may have: just go places. */
+const VISIT_OBJECTIVE = /visit|dock_at_base/;
+
 /** Shared fixer-network account: courier cargo is lent against it. */
 interface Fixer {
 	/** Unpaid liability for courier cargo that was lost or never delivered. */
@@ -81,6 +93,8 @@ export class MissionBot {
 	private readonly skip = new Set<string>();
 	/** Jumps to systems from the current one, cleared every step. */
 	private readonly routeCache = new Map<string, number | null>();
+	/** Starter mode: visit jobs still have somewhere to go. */
+	private starterPending = true;
 	/** Takes smuggling jobs only (role "smuggler"). */
 	private readonly smuggler: boolean;
 	/** Fixer account as of the last board read. */
@@ -94,9 +108,36 @@ export class MissionBot {
 		private readonly memory: Memory,
 		private readonly catalog: Catalog,
 		private readonly signal: AbortSignal,
+		private readonly mode: MissionMode = profile.role === "smuggler"
+			? "smuggler"
+			: "missions",
 	) {
 		this.home = profile.homeSystem ?? account.location?.system_id ?? "unknown";
-		this.smuggler = profile.role === "smuggler";
+		this.smuggler = mode === "smuggler";
+	}
+
+	/** A market-practice job: buy or sell N units of anything here. */
+	private isMarketJob(m: {
+		objectives?: { type: string; item_id?: string }[];
+	}): boolean {
+		const objs = m.objectives ?? [];
+		return (
+			objs.length > 0 &&
+			objs.every((o) => MARKET_OBJECTIVE.test(o.type) && !o.item_id)
+		);
+	}
+
+	/** A job the starter mode takes: market practice or visits only. */
+	private isStarterJob(m: {
+		type: string;
+		objectives?: { type: string; item_id?: string }[];
+	}): boolean {
+		if (isMining(m.type)) return false;
+		const objs = m.objectives ?? [];
+		return (
+			this.isMarketJob(m) ||
+			(objs.length > 0 && objs.every((o) => VISIT_OBJECTIVE.test(o.type)))
+		);
 	}
 
 	private isContraband(itemId: string): boolean {
@@ -197,7 +238,15 @@ export class MissionBot {
 	private async rejectReason(offer: Offer): Promise<string | undefined> {
 		if (this.skip.has(offer.template_id ?? offer.mission_id))
 			return "given up before";
-		if (this.smuggler) {
+		if (this.mode === "starter") {
+			if (!this.isStarterJob(offer)) return "not a starter job";
+			if (offer.required_modules?.length)
+				return `needs ${offer.required_modules.join(", ")}`;
+			if (offer.rewards.credits < config.missionMinCredits)
+				return `pays ${offer.rewards.credits}cr`;
+			// Market practice needs no destination: it is done at any market.
+			if (this.isMarketJob(offer)) return undefined;
+		} else if (this.smuggler) {
 			if (!/smuggl/i.test(offer.type)) return "not smuggling";
 		} else if (UNSUPPORTED.test(offer.type) || UNSUPPORTED.test(offer.title))
 			return `type ${offer.type}`;
@@ -336,7 +385,8 @@ export class MissionBot {
 				log.info(
 					`completed "${m.title}": +${r?.credits_earned ?? 0}cr${xp ? `, xp ${xp}` : ""} (credits ${this.account.credits})`,
 				);
-				if (r?.chain_next) await this.accept(r.chain_next, "next in chain");
+				if (r?.chain_next && this.mode !== "starter")
+					await this.accept(r.chain_next, "next in chain");
 				this.couriers.delete(m.mission_id);
 			} catch (err) {
 				// Not actually done yet (e.g. progress lags): try again later.
@@ -367,6 +417,107 @@ export class MissionBot {
 			this.skip.add(id);
 			return undefined;
 		}
+	}
+
+	/**
+	 * Work open market-practice jobs at the docked station: buy the units the
+	 * buy jobs need and sell the units the sell jobs need into bids, using the
+	 * item that costs least to round-trip. Returns whether it traded.
+	 */
+	private async marketPractice(active: Active[]): Promise<boolean> {
+		let buy = 0;
+		let sell = 0;
+		for (const m of active) {
+			if (!this.isMarketJob(m)) continue;
+			for (const o of m.objectives ?? []) {
+				if (o.completed) continue;
+				const left = o.required - o.current;
+				if (o.type.startsWith("buy")) buy = Math.max(buy, left);
+				else sell = Math.max(sell, left);
+			}
+		}
+		if (!buy && !sell) return false;
+		const market = this.account.commands.spacemolt_market;
+		const items =
+			(await market.view_market({}).catch(() => undefined))?.structuredContent
+				?.items ?? [];
+		const credits = this.account.credits ?? 0;
+
+		// Cargo we already hold that someone bids for covers the sale.
+		const held = sell
+			? items.find(
+					(i) => i.buy_quantity >= sell && this.inCargo(i.item_id) >= sell,
+				)
+			: undefined;
+		const n = held ? buy : Math.max(buy, sell);
+		const sellHere = held ? 0 : sell;
+		let pick: { id: string; cost: number } | undefined;
+		if (n > 0)
+			for (const i of items) {
+				if (i.best_sell <= 0 || i.sell_quantity < n) continue;
+				if (sellHere && (i.best_buy <= 0 || i.buy_quantity < sellHere))
+					continue;
+				const size = this.catalog.item(i.item_id)?.size ?? 1;
+				if (size * n > this.freeCargo()) continue;
+				const cost = i.best_sell * n - i.best_buy * sellHere;
+				if (i.best_sell * n > credits) continue;
+				if (!pick || cost < pick.cost) pick = { id: i.item_id, cost };
+			}
+		if (n > 0 && !pick) {
+			log.info(
+				`market practice: nothing here to ${sellHere ? "buy and sell" : "buy"} ${n} of within ${credits}cr`,
+			);
+			return false;
+		}
+		try {
+			if (pick) {
+				await this.s.buy({ id: pick.id, quantity: n });
+				log.info(`market practice: bought ${n} ${pick.id}`);
+			}
+			const sellId = held?.item_id ?? (sellHere ? pick?.id : undefined);
+			if (sellId) {
+				const r = await this.s.sell({ id: sellId, quantity: sell });
+				log.info(
+					`market practice: sold ${sell} ${sellId} (+${r.delta?.details?.total_earned ?? "?"}cr)`,
+				);
+			}
+			return true;
+		} catch (err) {
+			log.info(`market practice: ${err instanceof Error ? err.message : err}`);
+			return false;
+		}
+	}
+
+	/**
+	 * Starter jobs while bootstrapping, between mining steps. Docked, it turns
+	 * in, reads the board, takes market-practice and visit-only jobs and works
+	 * the market ones; then flies to the nearest open visit. Returns false
+	 * when there is nothing for it to do, so the miner takes the step.
+	 */
+	private async starterStep(): Promise<boolean> {
+		// Only look when docked anyway, or when visits are under way.
+		if (!this.dockedBase && !this.starterPending) return false;
+		let missions = await this.missions();
+		if (this.dockedBase) {
+			if (await this.turnIn(missions.active)) missions = await this.missions();
+			if (await this.fillSlots(missions)) missions = await this.missions();
+			if (await this.marketPractice(missions.active)) {
+				missions = await this.missions();
+				if (await this.turnIn(missions.active))
+					missions = await this.missions();
+			}
+		}
+		const visits = missions.active.filter(
+			(m) => this.isStarterJob(m) && !this.isMarketJob(m),
+		);
+		const dest = await this.nextDestination(visits);
+		this.starterPending = !!dest;
+		if (!dest) return false;
+		log.info(
+			`starter job: heading to ${dest.baseId ? (this.stationOfBase(dest.baseId)?.name ?? dest.baseId) : dest.systemId}`,
+		);
+		await this.goTo(dest);
+		return true;
 	}
 
 	/**
@@ -603,7 +754,16 @@ export class MissionBot {
 
 	/** One decision: hand in, take missions, fly, explore or wait. */
 	async step(): Promise<void> {
+		await this.tryStep();
+	}
+
+	/**
+	 * One decision. In starter mode, returns false without acting when no
+	 * starter job needs it (see `starterStep`).
+	 */
+	async tryStep(): Promise<boolean> {
 		this.routeCache.clear();
+		if (this.mode === "starter") return this.starterStep();
 		const loc = this.account.location;
 		if (loc?.system_id && !this.memory.system(loc.system_id))
 			await chartCurrentSystem(this.account, this.memory);
@@ -611,7 +771,7 @@ export class MissionBot {
 		if (!(await this.dockHere())) {
 			log.warn("no known station to dock at; waiting");
 			await sleep(config.idleWaitMs, this.signal);
-			return;
+			return true;
 		}
 		await this.service();
 		await recordMarketPrices(this.account, this.memory).catch(() => {});
@@ -626,6 +786,7 @@ export class MissionBot {
 		// Goods for deliveries (also ones held over from an earlier run), then
 		// hand in whatever those goods completed.
 		await this.stockUp(missions.active);
+		await this.marketPractice(missions.active);
 		missions = await this.missions();
 		if (await this.turnIn(missions.active)) missions = await this.missions();
 
@@ -635,7 +796,7 @@ export class MissionBot {
 				`heading to ${dest.baseId ? (this.stationOfBase(dest.baseId)?.name ?? dest.baseId) : dest.systemId} (${missions.active.length}/${missions.max_missions} missions)`,
 			);
 			await this.goTo(dest);
-			return;
+			return true;
 		}
 		if (missions.active.length) {
 			// Unfinished objectives with nowhere known to go: try handing the
@@ -644,6 +805,8 @@ export class MissionBot {
 				if (m.objectives?.every((o) => o.completed)) continue;
 				// Mining contracts from bootstrapping finish when it mines again.
 				if (isMining(m.type)) continue;
+				// Market practice from bootstrapping is done at any market.
+				if (this.isMarketJob(m)) continue;
 				// Abandoning a courier run with its cargo aboard makes the
 				// cargo fixer debt: keep it until it can be delivered.
 				if (this.couriers.has(m.mission_id) || /smuggl/i.test(m.type)) {
@@ -655,7 +818,7 @@ export class MissionBot {
 				this.skip.add(m.template_id ?? m.mission_id);
 				await this.s.abandon_mission({ id: m.mission_id }).catch(() => {});
 			}
-			return;
+			return true;
 		}
 
 		// Nothing to do here: look at another board, else wait for this one.
@@ -663,17 +826,18 @@ export class MissionBot {
 		if (next) {
 			log.info(`nothing doable here; checking the board at ${next.name}`);
 			await this.goTo({ systemId: next.systemId, baseId: next.baseId });
-			return;
+			return true;
 		}
 		// No other board known: chart the nearest policed system in range.
 		const unknown = await this.unchartedSystem();
 		if (unknown) {
 			log.info(`nothing doable here; exploring ${unknown} for more boards`);
 			await this.goTo({ systemId: unknown });
-			return;
+			return true;
 		}
 		log.info("no doable missions in range; waiting");
 		await sleep(config.idleWaitMs, this.signal);
+		return true;
 	}
 
 	/** Nearest uncharted, policed system within range of home. */

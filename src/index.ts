@@ -141,7 +141,25 @@ for (const account of accounts) {
 				? goal
 				: config.creditReserve;
 	}
-	const p = new Player(account, profile, miner, role, abort.signal);
+	// Bootstrapping also takes the starter jobs (market practice, visits)
+	// whenever it docks, and mines the rest of the time.
+	const starter = new MissionBot(
+		account,
+		profile,
+		memory,
+		catalog,
+		abort.signal,
+		"starter",
+	);
+	const bootstrap =
+		role === miner
+			? miner
+			: {
+					step: async () => {
+						if (!(await starter.tryStep())) await miner.step();
+					},
+				};
+	const p = new Player(account, profile, bootstrap, role, abort.signal);
 	seats.push({ run: () => withPlayer(player, () => p.run()), close });
 }
 

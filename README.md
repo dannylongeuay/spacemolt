@@ -21,20 +21,25 @@ Uses [`@spacemolt/lib`](https://github.com/SpaceMolt/spacemolt-lib).
 
 `bun start` plays every account your key owns that has a profile in
 `src/players.ts`, all at once; log lines are tagged with the player's name.
-A profile sets the role (`miner` or `missions`), starting empire, home system
-and range (`maxJumps`). Goal: one player per starting empire.
+A profile sets the role (`miner`, `missions` or `smuggler`), starting empire,
+home system and range (`maxJumps`). Goal: one player per starting empire.
 
-| Player | Empire   | Role    |
-| ------ | -------- | ------- |
-| Dean   | Nebula   | miner   |
-| Solo   | Solarian | missions |
+| Player | Empire   | Role     | Bootstraps to |
+| ------ | -------- | -------- | ------------- |
+| Dean   | Nebula   | miner    | -             |
+| Solo   | Solarian | missions | 5,000cr       |
+| Dupe   | Voidborn | smuggler | 3,000cr       |
 
 ### Bootstrap
 
 A new player has little money, so every player whose role isn't mining starts
 by **bootstrapping**: it runs the mining bot (below), including mining
 contracts, until it holds `bootstrapCredits` (5,000 by default, per profile
-via `bootstrapCredits`). It reinvests in mining until halfway there
+via `bootstrapCredits`). Whenever it is docked it also takes the **starter
+jobs** on the board: market practice ("buy/sell 10 units of anything", worth
+1,000cr each, done by buying and selling the item that costs least to
+round-trip) and exploration jobs that only ask it to visit systems or dock
+at stations within range; it flies those before going back to mining. It reinvests in mining until halfway there
 (`bootstrapSaveFrom`), then stops buying upgrades and hulls and saves the
 rest. Then it turns to its role. If its credits later fall
 below `rebootstrapBelow` (40%) of that, it bootstraps again.
@@ -57,13 +62,32 @@ Keeps its 5 mission slots full of contracts that point the same way:
    `maxJumps`, paying at least `missionMinCredits`, with time to get there
    (`missionTicksPerJump`). Ranked by credits per jump, with a bonus for
    destinations already on the route. Mining, combat, smuggling, salvage,
-   community, rescue and market (buy/sell order) jobs are skipped for now.
+   community and rescue jobs are skipped for now (market practice is taken
+   while bootstrapping, see above).
    Cargo no active mission needs is sold.
 3. **Stock up**: goods a delivery needs and does not provide are bought here,
    if they cost less than the reward; otherwise the mission is abandoned.
 4. **Fly** to the nearest unfinished objective and dock there. With nothing
    doable, it checks the next known station's board in range, else charts the
    nearest uncharted policed system in range, else waits.
+
+## Smuggler
+
+The mission runner with role `smuggler` takes only smuggling jobs:
+
+- **Courier runs** ("Quiet Delivery", "Border Job"): the fixer provides the
+  contraband on accept, lent against a shared allowance (2,500cr to start,
+  +250 per delivery). It takes one only if its `cargo_liability` fits what is
+  left of the allowance, and never abandons one while its cargo is aboard:
+  lost or undelivered cargo becomes fixer debt. A run whose cargo is gone
+  (seized) is dropped, and debt is repaid when the wallet allows.
+- **Black-market orders**: deliver contraband it sources itself. Taken like
+  any delivery; dropped (at no cost) if the goods aren't sold where it was
+  accepted.
+
+Customs fine contraband at twice its value (`customsFineMultiplier`; every
+empire bans the same 8 items), so it only takes a job if it could pay the
+fine for everything it would carry: a fine it can't pay means 24h detention.
 
 ## Mining/trading bot
 

@@ -67,6 +67,7 @@ async function openState(player: string) {
 			const world = await store.loadWorld();
 			memory.load(world);
 			miningSpeed = await store.loadMiningSpeed();
+			memory.loadBoardReads(await store.loadBoardReads());
 			memory.attach(store);
 			log.info(
 				`loaded state: ${world.systems.length} systems, ${world.pois.length} POIs, ${world.prices.length} prices, ${miningSpeed.size} mining speeds`,

@@ -75,6 +75,13 @@ Keeps its 5 mission slots full of contracts that point the same way:
    doable, it checks the next known station's board in range, else charts the
    nearest uncharted policed system in range, else waits.
 
+A stop it docks at that doesn't count (the server wants another stop of that
+mission first) is skipped until another objective of the mission completes,
+so it doesn't bounce between the nearest such stops. Missions it didn't take
+from a board this run (storyline jobs accepted as "next in chain", or ones
+held over from an earlier run) are checked once against the board rules and
+dropped if it can't do them, so they don't hold a slot forever.
+
 ## Explorer
 
 The mission runner with role `explorer` takes exploration jobs whose
@@ -165,7 +172,9 @@ For a `miner` profile:
    the station that issued it. Contracts for ore no belt in range still has
    are abandoned (they have no deadline and would hold a slot forever), and
    with slots free it flies to read the board at another station in range
-   every `contractTourMs` (30 min). Each board read is logged with how many
+   every `contractTourMs` (30 min). When it last read each board is kept
+   in the store (`player_board_reads`), so a restart doesn't send it round
+   every board again. Each board read is logged with how many
    mining contracts it had and why any were skipped.
 3. **Dock** at the nearest station: repair, refuel, then **sell**. It sells
    into buy orders at whatever they pay; the rest is listed as one sell order

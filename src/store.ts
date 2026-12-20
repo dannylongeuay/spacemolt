@@ -41,6 +41,7 @@ export interface Persistence {
 	saveEmpire(systemId: string, empire: string): Promise<void>;
 	saveMiningSpeed(power: number, secsPerUnit: number): Promise<void>;
 	saveRun(run: MiningRun): Promise<void>;
+	saveBoardRead(key: string, at: number): Promise<void>;
 }
 
 const ts = (ms: number) => new Date(ms);
@@ -136,6 +137,25 @@ export class Store implements Persistence {
 				r.secs_per_unit,
 			]),
 		);
+	}
+
+	/** When this player last read each mission board, by key (see Memory). */
+	async loadBoardReads(): Promise<Map<string, number>> {
+		const rows = await this.sql`
+			SELECT key, read_at FROM player_board_reads WHERE player = ${this.player}`;
+		return new Map(
+			rows.map((r: { key: string; read_at: Date }) => [
+				r.key,
+				ms(r.read_at) ?? 0,
+			]),
+		);
+	}
+
+	async saveBoardRead(key: string, at: number): Promise<void> {
+		await this.sql`
+			INSERT INTO player_board_reads (player, key, read_at)
+			VALUES (${this.player}, ${key}, ${ts(at)})
+			ON CONFLICT (player, key) DO UPDATE SET read_at = EXCLUDED.read_at`;
 	}
 
 	async saveSystem(sys: SystemInfo): Promise<void> {

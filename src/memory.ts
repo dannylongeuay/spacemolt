@@ -58,6 +58,8 @@ export class Memory {
 		prices: {},
 		empires: {},
 	};
+	/** When this player last read each mission board, by key (e.g. "contracts:<base_id>"). */
+	private readonly boardReads = new Map<string, number>();
 	private store?: Persistence;
 	/** Pending background writes, chained so they apply in order. */
 	private writes: Promise<void> = Promise.resolve();
@@ -75,6 +77,21 @@ export class Memory {
 		for (const p of world.prices)
 			this.data.prices[p.itemId] = { price: p.price, at: p.at };
 		Object.assign(this.data.empires, world.empires);
+	}
+
+	/** Restore this player's board-read times from a previous run. */
+	loadBoardReads(reads: Map<string, number>): void {
+		for (const [k, at] of reads) this.boardReads.set(k, at);
+	}
+
+	/** When a board was last read for a purpose (epoch ms), if ever. */
+	boardReadAt(key: string): number | undefined {
+		return this.boardReads.get(key);
+	}
+
+	recordBoardRead(key: string, at = Date.now()): void {
+		this.boardReads.set(key, at);
+		this.enqueue((s) => s.saveBoardRead(key, at));
 	}
 
 	/** Wait for background writes to finish (on shutdown). */

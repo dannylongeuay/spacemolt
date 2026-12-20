@@ -81,6 +81,21 @@ export const migrations: { version: number; name: string; sql: string }[] = [
 			CREATE INDEX mining_runs_player_ended_idx ON mining_runs (player, ended_at DESC);
 		`,
 	},
+	{
+		version: 2,
+		name: "board reads",
+		sql: `
+			-- When each player last read a station's mission board, per purpose
+			-- (key, e.g. 'contracts:<base_id>'), so a restart doesn't re-read
+			-- every board in range.
+			CREATE TABLE player_board_reads (
+				player  text NOT NULL,
+				key     text NOT NULL,
+				read_at timestamptz NOT NULL,
+				PRIMARY KEY (player, key)
+			);
+		`,
+	},
 ];
 
 /** Arbitrary constant for the migration advisory lock. */

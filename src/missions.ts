@@ -108,6 +108,14 @@ export class MissionBot {
 	/** Courier runs whose cargo the fixer provided, by mission id (this run). */
 	private readonly couriers = new Set<string>();
 	/**
+	 * Stops docked at that didn't count (the server wants another stop of the
+	 * mission first): "mission:objective index" -> how many of the mission's
+	 * objectives were complete then. Skipped until that number changes.
+	 */
+	private readonly stalled = new Map<string, number>();
+	/** Active missions already checked against the board rules this run. */
+	private readonly vetted = new Set<string>();
+	/**
 	 * Skill levels the server demanded, by kind of job (see `kindOf`): those
 	 * jobs are skipped until the pilot has the level.
 	 */
@@ -755,6 +763,7 @@ export class MissionBot {
 				this.kindOf(offer),
 			);
 			if (!missionId) continue;
+			this.vetted.add(missionId);
 			taken++;
 			if (fallback) fallbackRoom--;
 			if (offer.provided_items) {
@@ -806,16 +815,65 @@ export class MissionBot {
 		return undefined;
 	}
 
+	/**
+	 * Check active missions not taken from a board this run (storyline jobs
+	 * accepted as "next in chain", and ones held over from an earlier run)
+	 * against the board rules once, and drop those it can't do: they would
+	 * otherwise hold a slot forever. Where goods come from isn't judged here
+	 * (`stockUp` handles that), nor are pay, mining contracts and market
+	 * practice from bootstrapping, or smuggling jobs (cargo aboard would
+	 * become fixer debt). Returns whether it dropped any.
+	 */
+	private async vet(active: Active[]): Promise<boolean> {
+		let dropped = false;
+		for (const m of active) {
+			if (this.vetted.has(m.mission_id)) continue;
+			this.vetted.add(m.mission_id);
+			const open = (m.objectives ?? []).filter((o) => !o.completed);
+			if (!open.length || isMining(m.type) || this.isMarketJob(m)) continue;
+			if (this.couriers.has(m.mission_id) || this.isSmuggling(m)) continue;
+			const asOffer = {
+				...m,
+				objectives: open.map((o) => ({
+					...o,
+					quantity: o.required - o.current,
+					target_base_id: o.target_base,
+				})),
+			} as unknown as Offer;
+			const why = await this.rejectReason(asOffer);
+			if (!why || /^(pays |given up|goods |can't afford)/.test(why)) continue;
+			log.info(`abandoning "${m.title}": ${why}`);
+			this.skip.add(m.template_id ?? m.mission_id);
+			await this.s.abandon_mission({ id: m.mission_id }).catch(() => {});
+			dropped = true;
+		}
+		return dropped;
+	}
+
 	/** The nearest unfinished objective's destination. */
 	private async nextDestination(
 		active: Active[],
 	): Promise<Destination | undefined> {
 		let best: { dest: Destination; n: number } | undefined;
 		for (const m of active) {
-			for (const o of m.objectives ?? []) {
+			const objs = m.objectives ?? [];
+			const done = objs.filter((o) => o.completed).length;
+			for (const [i, o] of objs.entries()) {
 				if (o.completed) continue;
 				const dest = this.destOf(o);
 				if (!dest.systemId) continue;
+				const key = `${m.mission_id}:${i}`;
+				// Docked at a stop (not a delivery) that still didn't count: the
+				// server wants another stop first. Without this it would bounce
+				// between the nearest such stops forever.
+				if (!o.item_id && dest.baseId && dest.baseId === this.dockedBase) {
+					if (this.stalled.get(key) !== done)
+						log.info(
+							`"${m.title}": docking at ${this.stationOfBase(dest.baseId)?.name ?? dest.baseId} didn't count yet; trying its other stops first`,
+						);
+					this.stalled.set(key, done);
+				}
+				if (this.stalled.get(key) === done) continue;
 				const n = (await this.jumps(dest.systemId)) ?? Number.POSITIVE_INFINITY;
 				// Already docked at a delivery's station: nothing more to fly to.
 				if (dest.baseId && dest.baseId === this.dockedBase) continue;
@@ -908,6 +966,7 @@ export class MissionBot {
 		if (await this.dropSeized(missions.active))
 			missions = await this.missions();
 		if (await this.fillSlots(missions)) missions = await this.missions();
+		if (await this.vet(missions.active)) missions = await this.missions();
 		if (this.smuggler) await this.repayFixer();
 		// Goods for deliveries (also ones held over from an earlier run), then
 		// hand in whatever those goods completed.

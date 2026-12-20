@@ -37,8 +37,6 @@ export const isMining = (type: string) => /mining|(^|_)mine(_|$)/i.test(type);
 export class MiningContracts {
 	private active: Active[] = [];
 	private maxMissions = 5;
-	/** When each station's board was last read, by base id. */
-	private readonly boardReadAt = new Map<string, number>();
 	/** When the miner last set out to read each station's board, by base id. */
 	private readonly tourAt = new Map<string, number>();
 	/** Contracts (template or mission ids) given up on. */
@@ -50,6 +48,14 @@ export class MiningContracts {
 		/** Ores still to be had at belts in range. */
 		private readonly minableOres: () => Set<string>,
 	) {}
+
+	/**
+	 * When a station's board was last read for contracts. Kept in Memory (and
+	 * the store), so a restart doesn't send the miner round every board again.
+	 */
+	private readAt(baseId: string): number | undefined {
+		return this.memory.boardReadAt(`contracts:${baseId}`);
+	}
 
 	private get s(): Commands {
 		return this.account.commands.spacemolt;
@@ -68,7 +74,7 @@ export class MiningContracts {
 			(p) =>
 				p.baseId &&
 				p.baseId !== this.account.location?.docked_at &&
-				stale(this.boardReadAt, p.baseId) &&
+				now - (this.readAt(p.baseId) ?? 0) >= config.contractTourMs &&
 				// Don't retry a station we couldn't reach until the next tour.
 				stale(this.tourAt, p.baseId),
 		);
@@ -182,12 +188,8 @@ export class MiningContracts {
 		if (!baseId) return;
 		const free = this.maxMissions - this.active.length;
 		if (free <= 0) return;
-		if (
-			Date.now() - (this.boardReadAt.get(baseId) ?? 0) <
-			config.boardRefreshMs
-		)
-			return;
-		this.boardReadAt.set(baseId, Date.now());
+		if (Date.now() - (this.readAt(baseId) ?? 0) < config.boardRefreshMs) return;
+		this.memory.recordBoardRead(`contracts:${baseId}`);
 
 		let offers: Offer[];
 		try {

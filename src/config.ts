@@ -72,4 +72,9 @@ export const config = {
 	 * jump to their farthest destination.
 	 */
 	missionTicksPerJump: 30,
+	/**
+	 * Customs fines are this multiple of the seized contraband's value (2x in
+	 * every empire): a smuggler only carries what it could pay the fine for.
+	 */
+	customsFineMultiplier: 2,
 };

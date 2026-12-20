@@ -43,6 +43,14 @@ type Progress = {
 const UNSUPPORTED =
 	/mining|(^|_)mine(_|$)|kill|bounty|patrol|combat|cull|hunt|pirate|smuggl|salvage|wreck|community|escort|rescue|distress/i;
 
+/** Shared fixer-network account: courier cargo is lent against it. */
+interface Fixer {
+	/** Unpaid liability for courier cargo that was lost or never delivered. */
+	debt: number;
+	/** Allowance left for more courier cargo. */
+	available: number;
+}
+
 /** Where an objective sends the ship. */
 interface Destination {
 	systemId?: string;
@@ -55,6 +63,13 @@ interface Destination {
  * at their destination. Combat, smuggling, salvage and community jobs are
  * skipped; a delivery's goods are bought at the station it was accepted at
  * when the mission does not provide them.
+ *
+ * As a smuggler (role "smuggler") it takes only smuggling jobs instead:
+ * courier runs, whose contraband the fixer lends against a shared allowance,
+ * and black-market orders, whose goods it must source. A courier run is never
+ * abandoned while its cargo is aboard (lost cargo becomes fixer debt), only
+ * jobs whose customs fine it could pay if caught are taken, and fixer debt is
+ * repaid when it can afford to.
  */
 export class MissionBot {
 	private readonly home: string;
@@ -66,6 +81,12 @@ export class MissionBot {
 	private readonly skip = new Set<string>();
 	/** Jumps to systems from the current one, cleared every step. */
 	private readonly routeCache = new Map<string, number | null>();
+	/** Takes smuggling jobs only (role "smuggler"). */
+	private readonly smuggler: boolean;
+	/** Fixer account as of the last board read. */
+	private fixer: Fixer = { debt: 0, available: 0 };
+	/** Courier runs whose cargo the fixer provided, by mission id (this run). */
+	private readonly couriers = new Set<string>();
 
 	constructor(
 		private readonly account: Account,
@@ -75,6 +96,24 @@ export class MissionBot {
 		private readonly signal: AbortSignal,
 	) {
 		this.home = profile.homeSystem ?? account.location?.system_id ?? "unknown";
+		this.smuggler = profile.role === "smuggler";
+	}
+
+	private isContraband(itemId: string): boolean {
+		const item = this.catalog.item(itemId);
+		return !!item && "category" in item && item.category === "contraband";
+	}
+
+	/** What customs would fine for contraband aboard plus `extra` units. */
+	private customsFine(extra: Record<string, number> = {}): number {
+		let value = 0;
+		const add = (id: string, n: number) => {
+			if (this.isContraband(id))
+				value += n * (this.catalog.item(id)?.base_value ?? 0);
+		};
+		for (const c of this.account.cargo ?? []) add(c.item_id, c.quantity);
+		for (const [id, n] of Object.entries(extra)) add(id, n);
+		return value * config.customsFineMultiplier;
 	}
 
 	private get s(): Commands {
@@ -158,10 +197,16 @@ export class MissionBot {
 	private async rejectReason(offer: Offer): Promise<string | undefined> {
 		if (this.skip.has(offer.template_id ?? offer.mission_id))
 			return "given up before";
-		if (UNSUPPORTED.test(offer.type) || UNSUPPORTED.test(offer.title))
+		if (this.smuggler) {
+			if (!/smuggl/i.test(offer.type)) return "not smuggling";
+		} else if (UNSUPPORTED.test(offer.type) || UNSUPPORTED.test(offer.title))
 			return `type ${offer.type}`;
 		if (offer.community) return "community";
-		if (offer.cargo_liability) return "smuggling";
+		if (offer.cargo_liability) {
+			if (!this.smuggler) return "smuggling";
+			if (offer.cargo_liability > this.fixer.available)
+				return "liability over fixer allowance";
+		}
 		if (offer.required_modules?.length)
 			return `needs ${offer.required_modules.join(", ")}`;
 		if (offer.rewards.credits < config.missionMinCredits)
@@ -173,7 +218,8 @@ export class MissionBot {
 		let farthest = 0;
 		for (const o of objectives) {
 			if (o.target_player) return "targets a player";
-			if (UNSUPPORTED.test(o.type)) return `objective ${o.type}`;
+			if (!this.smuggler && UNSUPPORTED.test(o.type))
+				return `objective ${o.type}`;
 			const dest = this.destOf(o);
 			// Goods already aboard (e.g. left from an earlier run) need no room.
 			if (o.item_id)
@@ -192,6 +238,17 @@ export class MissionBot {
 		// Provided goods also take cargo space.
 		for (const q of Object.values(offer.provided_items ?? {})) units += q;
 		if (units > this.freeCargo()) return `needs ${units} cargo space`;
+		if (this.smuggler) {
+			// Contraband it would carry: provided, or bought for the order.
+			const goods: Record<string, number> = { ...offer.provided_items };
+			if (!offer.provided_items)
+				for (const o of objectives)
+					if (o.item_id)
+						goods[o.item_id] = (goods[o.item_id] ?? 0) + (o.quantity ?? 0);
+			const fine = this.customsFine(goods);
+			if (fine > (this.account.credits ?? 0))
+				return `customs fine ${fine}cr unaffordable`;
+		}
 		if (offer.expires_in_ticks < farthest * config.missionTicksPerJump)
 			return "not enough time";
 		return undefined;
@@ -280,6 +337,7 @@ export class MissionBot {
 					`completed "${m.title}": +${r?.credits_earned ?? 0}cr${xp ? `, xp ${xp}` : ""} (credits ${this.account.credits})`,
 				);
 				if (r?.chain_next) await this.accept(r.chain_next, "next in chain");
+				this.couriers.delete(m.mission_id);
 			} catch (err) {
 				// Not actually done yet (e.g. progress lags): try again later.
 				log.info(
@@ -290,21 +348,71 @@ export class MissionBot {
 		return done;
 	}
 
-	/** Accept a mission by template or mission id. */
-	private async accept(id: string, why: string): Promise<boolean> {
+	/**
+	 * Accept a mission by template or mission id. Returns the accepted
+	 * mission's id, or undefined if it was refused.
+	 */
+	private async accept(id: string, why: string): Promise<string | undefined> {
 		try {
 			const r = (await this.s.accept_mission({ template_id: id })).delta
 				?.details;
 			log.info(`accepted "${r?.title ?? id}" (${why})`);
 			if (r?.mission_id && this.dockedBase)
 				this.acceptedAt.set(r.mission_id, this.dockedBase);
-			return true;
+			return r?.mission_id ?? id;
 		} catch (err) {
 			log.info(
 				`could not accept ${id}: ${err instanceof Error ? err.message : err}`,
 			);
 			this.skip.add(id);
-			return false;
+			return undefined;
+		}
+	}
+
+	/**
+	 * Courier runs whose provided cargo is gone (seized by customs) can't be
+	 * finished: abandon them now to free the slot. The loss is fixer debt
+	 * either way.
+	 */
+	private async dropSeized(active: Active[]): Promise<boolean> {
+		let dropped = false;
+		for (const m of active) {
+			if (!this.couriers.has(m.mission_id)) continue;
+			const lost = (m.objectives ?? []).find(
+				(o) =>
+					!o.completed &&
+					o.item_id &&
+					o.current + this.inCargo(o.item_id) < o.required,
+			);
+			if (!lost) continue;
+			log.warn(
+				`"${m.title}": ${lost.item_id} no longer aboard (seized?); abandoning, the loss becomes fixer debt`,
+			);
+			this.couriers.delete(m.mission_id);
+			this.skip.add(m.template_id ?? m.mission_id);
+			await this.s.abandon_mission({ id: m.mission_id }).catch(() => {});
+			dropped = true;
+		}
+		return dropped;
+	}
+
+	/** Repay fixer debt from the wallet when it leaves the reserve intact. */
+	private async repayFixer(): Promise<void> {
+		const debt = this.fixer.debt;
+		if (debt <= 0 || (this.account.credits ?? 0) - debt < config.creditReserve)
+			return;
+		try {
+			await this.account.commands.spacemolt_storage.deposit({
+				target: "fixer:tab",
+				item_id: "credits",
+				quantity: debt,
+			});
+			log.info(`repaid ${debt}cr fixer debt`);
+			this.fixer = { ...this.fixer, debt: 0 };
+		} catch (err) {
+			log.info(
+				`repaying fixer debt: ${err instanceof Error ? err.message : err}`,
+			);
 		}
 	}
 
@@ -371,7 +479,10 @@ export class MissionBot {
 
 		let offers: Offer[];
 		try {
-			offers = (await this.s.get_missions()).structuredContent?.missions ?? [];
+			const sc = (await this.s.get_missions()).structuredContent;
+			offers = sc?.missions ?? [];
+			const fixer = (sc as { fixer?: Fixer } | undefined)?.fixer;
+			if (fixer) this.fixer = { debt: fixer.debt, available: fixer.available };
 		} catch (err) {
 			log.info(`no mission board: ${err instanceof Error ? err.message : err}`);
 			return 0;
@@ -400,9 +511,20 @@ export class MissionBot {
 		let taken = 0;
 		for (const { offer } of doable) {
 			if (taken >= free) break;
+			// Each courier run takes its share of the fixer allowance.
+			const liability = offer.cargo_liability ?? 0;
+			if (liability > this.fixer.available) continue;
 			const id = offer.template_id ?? offer.mission_id;
-			if (await this.accept(id, `${offer.rewards.credits}cr, ${offer.type}`))
-				taken++;
+			const missionId = await this.accept(
+				id,
+				`${offer.rewards.credits}cr, ${offer.type}${liability ? `, ${liability}cr liability` : ""}`,
+			);
+			if (!missionId) continue;
+			taken++;
+			if (offer.provided_items) {
+				this.couriers.add(missionId);
+				this.fixer.available -= liability;
+			}
 		}
 		return taken;
 	}
@@ -497,7 +619,10 @@ export class MissionBot {
 
 		let missions = await this.missions();
 		if (await this.turnIn(missions.active)) missions = await this.missions();
+		if (await this.dropSeized(missions.active))
+			missions = await this.missions();
 		if (await this.fillSlots(missions)) missions = await this.missions();
+		if (this.smuggler) await this.repayFixer();
 		// Goods for deliveries (also ones held over from an earlier run), then
 		// hand in whatever those goods completed.
 		await this.stockUp(missions.active);
@@ -519,6 +644,12 @@ export class MissionBot {
 				if (m.objectives?.every((o) => o.completed)) continue;
 				// Mining contracts from bootstrapping finish when it mines again.
 				if (isMining(m.type)) continue;
+				// Abandoning a courier run with its cargo aboard makes the
+				// cargo fixer debt: keep it until it can be delivered.
+				if (this.couriers.has(m.mission_id) || /smuggl/i.test(m.type)) {
+					log.info(`keeping "${m.title}": no route to its destination yet`);
+					continue;
+				}
 				if (await this.turnIn([{ ...m, percent_complete: 100 }])) continue;
 				log.info(`abandoning "${m.title}": no reachable objective`);
 				this.skip.add(m.template_id ?? m.mission_id);

@@ -2,7 +2,7 @@
  * Who plays what. Every account the Clerk key owns is run by the bot for its
  * role; an account without a profile here is skipped.
  */
-export type Role = "miner" | "missions";
+export type Role = "miner" | "missions" | "smuggler";
 
 export interface Profile {
 	role: Role;
@@ -34,5 +34,17 @@ export const players: Record<string, Profile> = {
 		empire: "solarian",
 		homeSystem: "sol",
 		maxJumps: 4,
+	},
+	/**
+	 * Voidborn smuggler: courier runs and black-market orders, carrying
+	 * contraband past customs. Bootstraps a cushion first, so a customs fine
+	 * never lands it in detention.
+	 */
+	Dupe: {
+		role: "smuggler",
+		empire: "voidborn",
+		homeSystem: "nexus_prime",
+		maxJumps: 4,
+		bootstrapCredits: 3000,
 	},
 };

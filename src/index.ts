@@ -129,7 +129,7 @@ for (const account of accounts) {
 		miningSpeed,
 	);
 	const role =
-		profile.role === "missions"
+		profile.role === "missions" || profile.role === "smuggler"
 			? new MissionBot(account, profile, memory, catalog, abort.signal)
 			: miner;
 	if (role !== miner) {

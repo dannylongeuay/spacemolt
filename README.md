@@ -161,6 +161,12 @@ when buying and when handing in. Goods with a catalog value of at least
 `bidFloorValue` are never sold into bids paying under `bidFloorShare` of it:
 they're listed instead.
 
+Every player short of fuel for a jump refuels at a station in the system it
+is in, or, with none there, calls a Salvage Authority tow (`distress_signal`
+type `tow`: a fee, and about 5 minutes waiting in place) and refuels where
+the tug docks it. The hunter also heads back to dock below
+`huntRefuelBelow` (half a tank).
+
 A POI that isn't where it was charted (mobile stations move between systems)
 is left out for `poiGoneMs` or until a chart shows it again; with no station
 left in the system or at home, it docks at the nearest known one.

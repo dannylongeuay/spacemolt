@@ -417,6 +417,8 @@ export class CombatBot {
 	/** Should it head for a station before hunting on? */
 	private async needsDock(active: Active[]): Promise<boolean> {
 		if (this.hullFraction() < config.combatRepairBelow) return true;
+		const ship = this.account.ship;
+		if (ship && ship.fuel < ship.max_fuel * config.huntRefuelBelow) return true;
 		if (this.cargoFraction() >= 0.8) return true;
 		if (active.some((m) => (m.objectives ?? []).every((o) => o.completed)))
 			return true;

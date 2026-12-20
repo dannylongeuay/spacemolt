@@ -120,6 +120,8 @@ export const config = {
 	 * weapon reach, and leave a species that got away alone for `elusiveMs`.
 	 */
 	combatChaseMs: 2 * 60 * 1000,
+	/** Hunter: go back to dock when fuel falls below this share of the tank. */
+	huntRefuelBelow: 0.5,
 	elusiveMs: 2 * 60 * 60 * 1000,
 	/**
 	 * Hunter: attack a pirate crew (every ship of it at the POI joins) only

@@ -50,17 +50,60 @@ export async function goToSystem(
 ): Promise<void> {
 	if (account.location?.system_id === systemId) return;
 	await ensureUndocked(account);
-	const plan = (await account.commands.spacemolt.find_route({ id: systemId }))
-		.structuredContent;
+	const route = async () =>
+		(await account.commands.spacemolt.find_route({ id: systemId }))
+			.structuredContent;
+	let plan = await route();
 	if (!plan?.found) throw new Error(`no route to ${systemId}`);
-	if (plan.estimated_fuel > plan.fuel_available)
-		throw new Error(`not enough fuel to reach ${systemId}`);
+	if (plan.estimated_fuel > plan.fuel_available) {
+		// Short of fuel: refuel here if there is a station, else get towed.
+		await refuelOrTow(account, memory);
+		await ensureUndocked(account);
+		plan = await route();
+		if (!plan?.found) throw new Error(`no route to ${systemId}`);
+		if (plan.estimated_fuel > plan.fuel_available)
+			throw new Error(`not enough fuel to reach ${systemId}`);
+	}
 	for (const hop of plan.route) {
 		if (hop.system_id === account.location?.system_id) continue;
 		log.info(`jumping to ${hop.name}`);
 		await account.commands.spacemolt.jump({ id: hop.system_id });
 	}
 	if (!memory.system(systemId)) await chartCurrentSystem(account, memory);
+}
+
+/**
+ * Out of fuel for the next jump: dock at a station in this system and
+ * refuel, or, with none here, call a Salvage Authority tow (a fee; the tug
+ * docks the ship at the nearest station selling fuel after about 5
+ * minutes, provided it stays put) and refuel there.
+ */
+async function refuelOrTow(account: Account, memory: Memory): Promise<void> {
+	const s = account.commands.spacemolt;
+	const here = account.location?.system_id;
+	const station = here ? memory.stationsIn(here)[0] : undefined;
+	if (station && !account.location?.docked_at) {
+		log.warn(`low on fuel: refuelling at ${station.name}`);
+		if (account.location?.poi_id !== station.id) {
+			log.info(`travelling to ${station.name}`);
+			await s.travel({ id: station.id });
+		}
+		await dockAt(account, memory, station);
+	} else if (!account.location?.docked_at) {
+		const r = (await s.distress_signal({ distress_type: "tow" })).delta
+			?.details;
+		const wait = (r?.tow_arrives_seconds ?? 300) + 20;
+		log.warn(
+			`out of fuel with no station here: called a tow (${r?.message ?? "no reply"}); waiting ${wait}s`,
+		);
+		await new Promise((done) => setTimeout(done, wait * 1000));
+		await s.get_location().catch(() => {});
+		if (!account.location?.docked_at)
+			throw new Error("the tow didn't arrive; still stranded");
+		log.info(`towed to ${account.location.docked_at}`);
+	}
+	const r = await s.refuel({});
+	log.info(`refuelled (${r.delta?.details?.cost ?? "?"}cr)`);
 }
 
 /** Travel to a POI (jumping systems first when needed). */

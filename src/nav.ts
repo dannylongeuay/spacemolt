@@ -1,6 +1,6 @@
 import type { Account } from "@spacemolt/lib";
 import { log } from "./log.ts";
-import type { Memory } from "./memory.ts";
+import type { Memory, PoiInfo } from "./memory.ts";
 
 /** Chart the current system into memory (POIs, stations, connections). */
 export async function chartCurrentSystem(
@@ -89,6 +89,34 @@ export async function dockAtNearestStation(
 		(here && memory.stationsIn(here)[0]) || memory.stationsIn(homeSystem)[0];
 	if (!station) throw new Error("no known station");
 	await goToPoi(account, memory, station.id);
+	await dockAt(account, memory, station);
+}
+
+/**
+ * Dock at a station (the ship must be at its POI). A station that refuses
+ * (a faction outpost, say: "Access denied") is remembered and never picked
+ * again this run, so the next step chooses another instead of retrying it.
+ */
+export async function dockAt(
+	account: Account,
+	memory: Memory,
+	station: PoiInfo,
+): Promise<void> {
 	log.info(`docking at ${station.name}`);
-	await account.commands.spacemolt.dock();
+	try {
+		await account.commands.spacemolt.dock();
+	} catch (err) {
+		const msg = err instanceof Error ? err.message : String(err);
+		const code = (err as { code?: string }).code;
+		if (
+			station.baseId &&
+			(code === "access_denied" || /access denied/i.test(msg))
+		) {
+			memory.markNoDock(station.baseId);
+			throw new Error(
+				`${station.name} refused docking (${msg}); choosing another station`,
+			);
+		}
+		throw err;
+	}
 }

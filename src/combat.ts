@@ -2,7 +2,7 @@ import type { Account } from "@spacemolt/lib";
 import { config } from "./config.ts";
 import { log, sleep } from "./log.ts";
 import type { Memory, PoiInfo } from "./memory.ts";
-import { chartCurrentSystem, goToPoi, goToSystem } from "./nav.ts";
+import { chartCurrentSystem, dockAt, goToPoi, goToSystem } from "./nav.ts";
 import type { Profile } from "./players.ts";
 import { type Catalog, recordMarketPrices, sellCargo } from "./trade.ts";
 import { fitted } from "./upgrade.ts";
@@ -452,8 +452,7 @@ export class CombatBot {
 			this.station();
 		if (!station) return false;
 		await goToPoi(this.account, this.memory, station.id);
-		log.info(`docking at ${station.name}`);
-		await this.s.dock();
+		await dockAt(this.account, this.memory, station);
 		return true;
 	}
 

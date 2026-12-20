@@ -60,6 +60,8 @@ export class Memory {
 	};
 	/** When this player last read each mission board, by key (e.g. "contracts:<base_id>"). */
 	private readonly boardReads = new Map<string, number>();
+	/** Stations that refused this player docking (e.g. faction outposts). */
+	private readonly noDock = new Set<string>();
 	private store?: Persistence;
 	/** Pending background writes, chained so they apply in order. */
 	private writes: Promise<void> = Promise.resolve();
@@ -199,7 +201,19 @@ export class Memory {
 	}
 
 	/** Stations in a system (POIs with a base). */
+	/** Stations in a system this player may dock at. */
 	stationsIn(systemId: string): PoiInfo[] {
-		return this.pois().filter((p) => p.systemId === systemId && p.baseId);
+		return this.pois().filter(
+			(p) => p.systemId === systemId && p.baseId && this.canDock(p.baseId),
+		);
+	}
+
+	/** Never pick this station again this run: it refused docking. */
+	markNoDock(baseId: string): void {
+		this.noDock.add(baseId);
+	}
+
+	canDock(baseId: string): boolean {
+		return !this.noDock.has(baseId);
 	}
 }

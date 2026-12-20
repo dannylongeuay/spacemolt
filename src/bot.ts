@@ -7,6 +7,7 @@ import { log, sleep } from "./log.ts";
 import { filterKey, type Memory, type PoiInfo } from "./memory.ts";
 import {
 	chartCurrentSystem,
+	dockAt,
 	dockAtNearestStation,
 	goToPoi,
 	goToSystem,
@@ -212,7 +213,10 @@ export class MinerBot {
 		const range = this.inRange();
 		return this.memory
 			.pois()
-			.filter((p) => p.baseId && range.has(p.systemId))
+			.filter(
+				(p) =>
+					p.baseId && this.memory.canDock(p.baseId) && range.has(p.systemId),
+			)
 			.sort((a, b) => this.hops(a.systemId) - this.hops(b.systemId));
 	}
 
@@ -270,8 +274,7 @@ export class MinerBot {
 		const detour = handIn ?? pickup ?? shop?.poi;
 		if (detour && allowDetour && !this.signal.aborted) {
 			await goToPoi(this.account, this.memory, detour.id);
-			log.info(`docking at ${detour.name}`);
-			await this.account.commands.spacemolt.dock();
+			await dockAt(this.account, this.memory, detour);
 			await this.serviceHere([], false);
 		}
 	}
@@ -405,8 +408,7 @@ export class MinerBot {
 		if (board) {
 			log.info(`checking the mission board at ${board.name} for contracts`);
 			await goToPoi(this.account, this.memory, board.id);
-			log.info(`docking at ${board.name}`);
-			await this.account.commands.spacemolt.dock();
+			await dockAt(this.account, this.memory, board);
 			await this.serviceAtStation();
 			return;
 		}

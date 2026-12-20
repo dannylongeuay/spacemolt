@@ -3,7 +3,7 @@ import { config } from "./config.ts";
 import { isMining } from "./contracts.ts";
 import { log, sleep } from "./log.ts";
 import type { Memory, PoiInfo } from "./memory.ts";
-import { chartCurrentSystem, goToPoi, goToSystem } from "./nav.ts";
+import { chartCurrentSystem, dockAt, goToPoi, goToSystem } from "./nav.ts";
 import type { Profile } from "./players.ts";
 import { type Catalog, recordMarketPrices, sellCargo } from "./trade.ts";
 
@@ -901,8 +901,7 @@ export class MissionBot {
 		}
 		if (this.dockedBase === station.baseId) return;
 		await goToPoi(this.account, this.memory, station.id);
-		log.info(`docking at ${station.name}`);
-		await this.s.dock();
+		await dockAt(this.account, this.memory, station);
 	}
 
 	/** Nearest charted station in range whose board has not been read lately. */
@@ -911,6 +910,7 @@ export class MissionBot {
 		let best: { poi: PoiInfo; n: number } | undefined;
 		for (const poi of this.memory.pois()) {
 			if (!poi.baseId || poi.baseId === this.dockedBase) continue;
+			if (!this.memory.canDock(poi.baseId)) continue;
 			if (now - (this.boardReadAt.get(poi.baseId) ?? 0) < config.boardRefreshMs)
 				continue;
 			const n = await this.jumps(poi.systemId);
@@ -931,8 +931,7 @@ export class MissionBot {
 			this.memory.stationsIn(this.home)[0];
 		if (!station) return false;
 		await goToPoi(this.account, this.memory, station.id);
-		log.info(`docking at ${station.name}`);
-		await this.s.dock();
+		await dockAt(this.account, this.memory, station);
 		return true;
 	}
 

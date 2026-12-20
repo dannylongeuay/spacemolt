@@ -117,6 +117,9 @@ booster and repair kits, then:
    hull and flees below `combatFleeBelow`. Then it loots its kills' wrecks and
    stays at the belt while there is quarry, returning to dock below
    `combatRepairBelow` hull, with a full hold or a finished job.
+   A target it can't bring into reach within `combatChaseMs`, or one that
+   leaves the battle alive (no wreck), has got away: it breaks off and leaves
+   that species alone for `elusiveMs`.
 
 ## Smuggler
 
@@ -150,6 +153,16 @@ trains by selling items through unofficial market channels.
 
 The mission runner only accepts a delivery whose goods (not provided, not
 aboard) are sold at the station it is docked at for less than the reward.
+Jobs taken from one board are judged together: cargo room and the cost of
+goods add up across them, and goods aboard count toward one job only, both
+when buying and when handing in. Goods with a catalog value of at least
+`bidFloorValue` are never sold into bids paying under `bidFloorShare` of it:
+they're listed instead.
+
+After `dryTourBoards` (6) boards in a row with nothing doable, the tour is
+dry: it charts unknown systems up to `roamJumps` (3) beyond its range first,
+takes jobs that far, and re-reads boards only every `dryBoardRefreshMs`
+(45 min) instead of circling the same empty ones.
 
 ## Mining/trading bot
 

@@ -36,8 +36,12 @@ export async function sellCargo(
 
 		let remaining = item.quantity;
 
-		// 1. Sell into every bid, whatever it pays.
-		const bidQty = listing?.buy_quantity ?? 0;
+		// 1. Sell into every bid, whatever it pays, unless valuable goods
+		// would go for scraps (bought goods left from a dropped delivery).
+		const scraps =
+			baseValue >= config.bidFloorValue &&
+			(listing?.best_buy ?? 0) < baseValue * config.bidFloorShare;
+		const bidQty = scraps ? 0 : (listing?.buy_quantity ?? 0);
 		const instantQty = Math.min(remaining, bidQty);
 		if (instantQty > 0) {
 			const res = await account.commands.spacemolt.sell({

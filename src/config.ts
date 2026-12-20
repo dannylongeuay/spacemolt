@@ -65,6 +65,21 @@ export const config = {
 	contractTourMs: 30 * 60 * 1000,
 	/** Re-read a station's mission board at most this often. */
 	boardRefreshMs: 10 * 60 * 1000,
+	/**
+	 * Mission runner: after this many boards in a row with nothing doable
+	 * (and no missions running), the tour is dry: it charts unknown systems
+	 * up to `roamJumps` beyond its range, takes jobs that far, and re-reads
+	 * boards only every `dryBoardRefreshMs`.
+	 */
+	dryTourBoards: 6,
+	roamJumps: 3,
+	dryBoardRefreshMs: 45 * 60 * 1000,
+	/**
+	 * Don't dump goods worth at least `bidFloorValue` (catalog base value)
+	 * into bids paying under this share of it: list them instead.
+	 */
+	bidFloorShare: 0.25,
+	bidFloorValue: 50,
 	/** Mission runner: skip missions paying less than this many credits. */
 	missionMinCredits: 200,
 	/**
@@ -98,6 +113,12 @@ export const config = {
 	combatPollMs: 4000,
 	/** Hunter: flee a battle that has lasted this long. */
 	combatMaxMs: 10 * 60 * 1000,
+	/**
+	 * Hunter: break off a chase after this long without the target in
+	 * weapon reach, and leave a species that got away alone for `elusiveMs`.
+	 */
+	combatChaseMs: 2 * 60 * 1000,
+	elusiveMs: 2 * 60 * 60 * 1000,
 	/**
 	 * Hunter: attack a pirate crew (every ship of it at the POI joins) only
 	 * if it has at most this many ships...

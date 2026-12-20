@@ -86,6 +86,8 @@ export class CombatBot {
 	private readonly skip = new Set<string>();
 	/** Belts where hunt-mission creatures were seen, with when. */
 	private readonly creaturesSeen = new Map<string, number>();
+	/** Species that outran it, until when they are left alone. */
+	private readonly elusive = new Map<string, number>();
 	private homeSet = false;
 
 	constructor(
@@ -590,6 +592,10 @@ export class CombatBot {
 				pass("already fighting");
 				continue;
 			}
+			if ((this.elusive.get(norm(c.species)) ?? 0) > Date.now()) {
+				pass("got away before");
+				continue;
+			}
 			if (
 				/leviathan/i.test(c.role) ||
 				/leviathan/i.test(c.species) ||
@@ -660,7 +666,20 @@ export class CombatBot {
 			if (poiId) this.checkedAt.set(poiId, Date.now());
 			return false;
 		}
-		await this.fight();
+		const outcome = await this.fight();
+		if (
+			quarry.kind === "creature" &&
+			(outcome === "escaped" ||
+				(outcome === "unclear" && !(await this.killedHere(quarry.name))))
+		) {
+			this.elusive.set(
+				norm(quarry.creature.species),
+				Date.now() + config.elusiveMs,
+			);
+			log.info(
+				`${quarry.name} got away; leaving ${quarry.creature.species} alone for ${config.elusiveMs / 3_600_000}h`,
+			);
+		}
 		await this.loot();
 		return true;
 	}
@@ -681,12 +700,16 @@ export class CombatBot {
 	 * kit below `combatKitBelow`, and flee below `combatFleeBelow` (or when
 	 * out of kits and still losing).
 	 */
-	private async fight(): Promise<void> {
+	private async fight(): Promise<"won" | "escaped" | "unclear" | "fled"> {
 		const me = this.account.player?.id;
 		let fleeing = false;
 		let stanceSet = false;
 		let kitFailed = false;
 		let closing = false;
+		/** When it last had the target in reach (or the battle began). */
+		let inReachAt = Date.now();
+		let enemiesLeft = false;
+		let escaped = false;
 		let missing = 0;
 		const started = Date.now();
 		while (!this.signal.aborted) {
@@ -704,6 +727,7 @@ export class CombatBot {
 			const enemies = parts.filter(
 				(p) => self && p.side_id !== self.side_id && (p.hull_pct ?? 1) > 0,
 			);
+			enemiesLeft = enemies.length > 0;
 			if (self && !enemies.length) break;
 			if (!stanceSet) {
 				stanceSet = true;
@@ -755,8 +779,15 @@ export class CombatBot {
 							`closing in on ${target.username} (distance ${target.zone_distance}, reach ${reach})`,
 						);
 					closing = true;
-					await this.battle.advance().catch(() => {});
-				} else closing = false;
+					if (Date.now() - inReachAt > config.combatChaseMs) {
+						log.info(`can't catch ${target.username}: breaking off`);
+						escaped = fleeing = true;
+						await this.battle.stance({ id: "flee" }).catch(() => {});
+					} else await this.battle.advance().catch(() => {});
+				} else {
+					closing = false;
+					inReachAt = Date.now();
+				}
 			}
 			await sleep(config.combatPollMs, this.signal);
 		}
@@ -764,6 +795,24 @@ export class CombatBot {
 		log.info(
 			`battle over: hull ${this.account.ship?.hull}/${this.account.ship?.max_hull}${fleeing ? " (fled)" : ""}`,
 		);
+		if (escaped) return "escaped";
+		if (fleeing) return "fled";
+		// The battle vanished with the enemy last seen alive: a kill between
+		// two reads, or it fled (the caller looks for a wreck).
+		return enemiesLeft ? "unclear" : "won";
+	}
+
+	/** Whether a wreck of its kill by this name lies here. */
+	private async killedHere(name: string): Promise<boolean> {
+		const wrecks = (
+			await this.account.commands.spacemolt_salvage
+				.wrecks()
+				.catch(() => undefined)
+		)?.structuredContent?.wrecks;
+		// Can't tell: assume a kill rather than shun the species.
+		if (!wrecks) return true;
+		const mine = this.account.player?.id;
+		return wrecks.some((w) => w.killer_id === mine && w.victim_name === name);
 	}
 
 	/** Loot the wrecks of its kills here, as far as the hold allows. */
@@ -775,12 +824,13 @@ export class CombatBot {
 		const mine = this.account.player?.id;
 		for (const w of wrecks) {
 			if (w.killer_id !== mine) continue;
-			if (!w.cargo.length && !w.modules.length) continue;
+			const cargo = w.cargo ?? [];
+			if (!cargo.length && !w.modules?.length) continue;
 			if (this.cargoFraction() >= 1) break;
 			try {
 				await salvage.loot({ id: w.id });
 				log.info(
-					`looted the wreck of ${w.victim_name} (${w.cargo.map((c) => `${c.quantity} ${c.item_id}`).join(", ") || "modules"})`,
+					`looted the wreck of ${w.victim_name} (${cargo.map((c) => `${c.quantity} ${c.item_id}`).join(", ") || "modules"})`,
 				);
 			} catch (err) {
 				log.info(

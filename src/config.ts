@@ -77,4 +77,28 @@ export const config = {
 	 * every empire): a smuggler only carries what it could pay the fine for.
 	 */
 	customsFineMultiplier: 2,
+
+	/** Hunter: re-check a hunting ground for quarry after this long. */
+	huntRecheckMs: 20 * 60 * 1000,
+	/** Hunter: dock for repairs when the hull falls below this fraction. */
+	combatRepairBelow: 0.7,
+	/** Hunter: use a repair kit in battle below this hull fraction... */
+	combatKitBelow: 0.5,
+	/** ...and flee below this one. */
+	combatFleeBelow: 0.35,
+	/** Hunter: repair kits kept aboard (bought when affordable). */
+	combatRepairKits: 2,
+	/** Hunter: check the battle this often. */
+	combatPollMs: 4000,
+	/** Hunter: flee a battle that has lasted this long. */
+	combatMaxMs: 10 * 60 * 1000,
+	/**
+	 * Hunter: attack a pirate crew (every ship of it at the POI joins) only
+	 * if it has at most this many ships...
+	 */
+	maxPirateCrew: 2,
+	/** ...and their hull plus shields is at most this multiple of ours. */
+	pirateHpRatio: 1.2,
+	/** Hunter: hunt creatures with up to this multiple of our hull + shields. */
+	creatureHpRatio: 3,
 };

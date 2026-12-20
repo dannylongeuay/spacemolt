@@ -1,5 +1,6 @@
 import { SpacemoltClient } from "@spacemolt/lib";
 import { MinerBot } from "./bot.ts";
+import { CombatBot } from "./combat.ts";
 import { config } from "./config.ts";
 import { log, withPlayer } from "./log.ts";
 import { Memory } from "./memory.ts";
@@ -129,9 +130,11 @@ for (const account of accounts) {
 		miningSpeed,
 	);
 	const role =
-		profile.role !== "miner"
-			? new MissionBot(account, profile, memory, catalog, abort.signal)
-			: miner;
+		profile.role === "miner"
+			? miner
+			: profile.role === "hunter"
+				? new CombatBot(account, profile, memory, catalog, abort.signal)
+				: new MissionBot(account, profile, memory, catalog, abort.signal);
 	if (role !== miner) {
 		// Bootstrapping: reinvest in mining at first, then save towards the
 		// goal once halfway there, so the player actually reaches it.

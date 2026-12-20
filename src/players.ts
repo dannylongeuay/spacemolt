@@ -2,7 +2,7 @@
  * Who plays what. Every account the Clerk key owns is run by the bot for its
  * role; an account without a profile here is skipped.
  */
-export type Role = "miner" | "missions" | "smuggler" | "explorer";
+export type Role = "miner" | "missions" | "smuggler" | "explorer" | "hunter";
 
 export interface Profile {
 	role: Role;
@@ -20,6 +20,8 @@ export interface Profile {
 	 * (default `config.bootstrapCredits`; miners never switch).
 	 */
 	bootstrapCredits?: number;
+	/** Hunter: take bounties on and attack pirates up to this tier (default 1). */
+	maxPirateTier?: number;
 }
 
 export const players: Record<string, Profile> = {
@@ -58,5 +60,18 @@ export const players: Record<string, Profile> = {
 		homeSystem: "horizon",
 		maxJumps: 6,
 		bootstrapCredits: 0,
+	},
+	/**
+	 * Crimson hunter: hunts wildlife and NPC pirates for bounties and loot,
+	 * picking only fights it can win and fleeing when the hull gets low.
+	 * Bootstraps the price of a shield booster and repair kits first.
+	 */
+	Cutt: {
+		role: "hunter",
+		empire: "crimson",
+		homeSystem: "krynn",
+		maxJumps: 3,
+		bootstrapCredits: 3000,
+		maxPirateTier: 1,
 	},
 };

@@ -21,7 +21,8 @@ Uses [`@spacemolt/lib`](https://github.com/SpaceMolt/spacemolt-lib).
 
 `bun start` plays every account your key owns that has a profile in
 `src/players.ts`, all at once; log lines are tagged with the player's name.
-A profile sets the role (`miner`, `missions`, `smuggler` or `explorer`),
+A profile sets the role (`miner`, `missions`, `smuggler`, `explorer` or
+`hunter`),
 starting empire,
 home system and range (`maxJumps`). Goal: one player per starting empire.
 
@@ -31,6 +32,7 @@ home system and range (`maxJumps`). Goal: one player per starting empire.
 | Solo   | Solarian | missions | 5,000cr       |
 | Dupe   | Voidborn | smuggler | 3,000cr       |
 | Skip   | Outer Rim | explorer | -             |
+| Cutt   | Crimson  | hunter   | 3,000cr       |
 
 ### Bootstrap
 
@@ -81,6 +83,33 @@ system surveys, plus market practice; jobs that need wormholes or data
 recovery are skipped. Between jobs it reads other boards in range and charts
 uncharted policed systems, which also feeds the shared map the other players
 use. It needs no capital, so it doesn't bootstrap.
+
+## Hunter
+
+The combat pilot (`src/combat.ts`). It bootstraps the price of a shield
+booster and repair kits, then:
+
+1. **Docked**: repairs, sells loot (keeping repair kits), hands in finished
+   jobs and takes combat jobs: creature hunts and pirate bounties up to
+   `maxPirateTier`. It fits a Shield Booster I in a free defense slot and keeps
+   `combatRepairKits` aboard when it can afford them. It sets its home station
+   as its respawn point.
+2. **Hunting ground**: the nearest asteroid belt in range not checked in
+   `huntRecheckMs`. Wildlife lives at belts; with a pirate bounty open, belts in
+   lawless systems (where pirates roam) come first, otherwise it stays in
+   policed space. Uncharted systems in range are charted on the way.
+3. **Picks a fight** from `get_nearby`. A pirate crew fights as one, so it
+   counts every ship of the crew at the POI: it attacks only crews with no
+   boss, at most `maxPirateCrew` ships and hull plus shields at most
+   `pirateHpRatio` times its own. Creatures must be wild, unprotected, not
+   already fighting and at most `creatureHpRatio` times its strength. Species
+   named by an open hunt come first; with no hunt open, any small game will do
+   (it drops hide and meat).
+4. **Battle**: it advances until the target is within weapon reach (lasers
+   don't fire from the outer ring), uses a repair kit below `combatKitBelow`
+   hull and flees below `combatFleeBelow`. Then it loots its kills' wrecks and
+   stays at the belt while there is quarry, returning to dock below
+   `combatRepairBelow` hull, with a full hold or a finished job.
 
 ## Smuggler
 

@@ -19,6 +19,7 @@ export async function sellCargo(
 ): Promise<void> {
 	if (!account.location?.docked_at) return;
 	const market = account.commands.spacemolt_market;
+	await cancelExtraOrders(account, catalog);
 
 	for (const item of [...(account.cargo ?? [])]) {
 		if (keep.has(item.item_id) || item.quantity <= 0) continue;
@@ -88,6 +89,67 @@ export async function sellCargo(
 				price_each: mine.price_each,
 			});
 		}
+	}
+}
+
+/** Stations whose orders each account has already tidied this run. */
+const tidied = new WeakMap<Account, Set<string>>();
+
+/**
+ * Cancel our extra sell orders at the docked station, keeping the newest one
+ * per item: older bots listed every load, piling up thousands of units at
+ * 1-2cr that nobody buys. Runs once per station per process.
+ */
+async function cancelExtraOrders(
+	account: Account,
+	catalog: Catalog,
+): Promise<void> {
+	const baseId = account.location?.docked_at;
+	if (!baseId) return;
+	const done = tidied.get(account) ?? new Set<string>();
+	tidied.set(account, done);
+	if (done.has(baseId)) return;
+	done.add(baseId);
+
+	const market = account.commands.spacemolt_market;
+	try {
+		const orders = [];
+		for (let page = 1; ; page++) {
+			const sc = (
+				await market.view_orders({
+					order_type: "sell",
+					sort_by: "newest",
+					page,
+					page_size: 50,
+				})
+			).structuredContent;
+			orders.push(...(sc?.orders ?? []));
+			if (!sc?.has_more) break;
+		}
+		const kept = new Set<string>();
+		const extra = orders.filter((o) => {
+			if (o.remaining <= 0 || o.faction_order) return false;
+			if (kept.has(o.item_id)) return true;
+			kept.add(o.item_id); // Newest first: this one stays.
+			return false;
+		});
+		if (!extra.length) return;
+
+		const units = new Map<string, number>();
+		for (const o of extra)
+			units.set(o.item_id, (units.get(o.item_id) ?? 0) + o.remaining);
+		for (let i = 0; i < extra.length; i += 50)
+			await market.cancel_order({
+				order_ids: extra.slice(i, i + 50).map((o) => o.order_id),
+			});
+		const what = [...units]
+			.map(([id, n]) => `${n} ${itemName(catalog, id)}`)
+			.join(", ");
+		log.info(`cancelled ${extra.length} extra sell order(s): ${what}`);
+	} catch (err) {
+		log.info(
+			`tidying orders failed: ${err instanceof Error ? err.message : err}`,
+		);
 	}
 }
 

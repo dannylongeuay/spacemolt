@@ -86,11 +86,14 @@ For a `miner` profile:
    the station that issued it. Contracts for ore no belt in range still has
    are abandoned (they have no deadline and would hold a slot forever), and
    with slots free it flies to read the board at another station in range
-   every `contractTourMs` (30 min).
+   every `contractTourMs` (30 min). Each board read is logged with how many
+   mining contracts it had and why any were skipped.
 3. **Dock** at the nearest station: repair, refuel, then **sell**. It sells
    into buy orders at whatever they pay; the rest is listed as one sell order
    per item (undercutting the lowest ask), and anything more while that order
-   is unsold goes to station storage, so the market isn't flooded.
+   is unsold goes to station storage, so the market isn't flooded. The first
+   time it docks at a station each run, it cancels any older extra sell
+   orders there, keeping the newest one per item.
 4. **Upgrade**: picks upgrades dynamically, never spending below
    `creditReserve`. Every mining laser, cargo expander and ore extraction
    filter in the catalog is valued by the credits per hour it adds at the best

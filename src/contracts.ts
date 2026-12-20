@@ -173,6 +173,10 @@ export class MiningContracts {
 		return detour;
 	}
 
+	private baseName(baseId: string): string {
+		return this.memory.pois().find((p) => p.baseId === baseId)?.name ?? baseId;
+	}
+
 	private async take(): Promise<void> {
 		const baseId = this.account.location?.docked_at;
 		if (!baseId) return;
@@ -188,24 +192,41 @@ export class MiningContracts {
 		let offers: Offer[];
 		try {
 			offers = (await this.s.get_missions()).structuredContent?.missions ?? [];
-		} catch {
-			return; // No mission board here.
+		} catch (err) {
+			log.info(
+				`no mission board at ${this.baseName(baseId)}: ${err instanceof Error ? err.message : err}`,
+			);
+			return;
 		}
 		const ores = this.minableOres();
-		const fits = (o: Offer) => {
-			if (this.skip.has(o.template_id ?? o.mission_id)) return false;
-			if (!isMining(o.type) || o.community || o.cargo_liability) return false;
-			if (o.required_modules?.length) return false;
-			if (o.rewards.credits < config.missionMinCredits) return false;
+		/** Why a contract won't do, or undefined if it will. */
+		const reject = (o: Offer): string | undefined => {
+			if (this.skip.has(o.template_id ?? o.mission_id)) return "given up";
+			if (o.community) return "community";
+			if (o.cargo_liability) return "cargo liability";
+			if (o.required_modules?.length) return "needs modules";
+			if (o.rewards.credits < config.missionMinCredits) return "low pay";
 			const objs = o.objectives ?? [];
-			return (
-				objs.length > 0 && objs.every((x) => x.item_id && ores.has(x.item_id))
-			);
+			if (!objs.length) return "no objectives";
+			const ore = objs.find((x) => !x.item_id || !ores.has(x.item_id));
+			if (ore) return `no ${ore.item_id ?? "ore"} in range`;
+			return undefined;
 		};
-		const picks = offers
-			.filter(fits)
+		const mining = offers.filter((o) => isMining(o.type));
+		const reasons = new Map<string, number>();
+		const doable: Offer[] = [];
+		for (const o of mining) {
+			const why = reject(o);
+			if (why) reasons.set(why, (reasons.get(why) ?? 0) + 1);
+			else doable.push(o);
+		}
+		const picks = doable
 			.sort((a, b) => b.rewards.credits - a.rewards.credits)
 			.slice(0, free);
+		const skipped = [...reasons].map(([r, n]) => `${n} ${r}`).join(", ");
+		log.info(
+			`board at ${this.baseName(baseId)}: ${offers.length} missions, ${mining.length} mining, ${doable.length} doable, ${free} slot(s) free${skipped ? ` (skipped: ${skipped})` : ""}`,
+		);
 		for (const o of picks) {
 			const id = o.template_id ?? o.mission_id;
 			try {

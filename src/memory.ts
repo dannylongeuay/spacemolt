@@ -109,6 +109,8 @@ export class World {
 	};
 	/** POIs found missing from where they were charted, until when. */
 	private readonly gone = new Map<string, number>();
+	/** Fuel per unit at each station, tax included, from the last refuel there (this run). */
+	private readonly fuelPrices = new Map<string, number>();
 	/** Each station's market (best ask and bid per item), as last read (persisted). */
 	private readonly markets = new Map<
 		string,
@@ -256,6 +258,15 @@ export class World {
 	/** When a station's market was last read (0 if never). */
 	marketReadAt(baseId: string): number {
 		return this.markets.get(baseId)?.at ?? 0;
+	}
+
+	/** What a unit of fuel cost at a station, tax included (last refuel there). */
+	recordFuelPrice(baseId: string, perUnit: number): void {
+		if (perUnit > 0) this.fuelPrices.set(baseId, perUnit);
+	}
+
+	fuelPrice(baseId: string): number | undefined {
+		return this.fuelPrices.get(baseId);
 	}
 
 	/** A station's market, if read within `maxAgeMs`. */
@@ -414,6 +425,14 @@ export class Memory {
 
 	marketReadAt(baseId: string): number {
 		return this.world.marketReadAt(baseId);
+	}
+
+	recordFuelPrice(baseId: string, perUnit: number): void {
+		this.world.recordFuelPrice(baseId, perUnit);
+	}
+
+	fuelPrice(baseId: string): number | undefined {
+		return this.world.fuelPrice(baseId);
 	}
 
 	bid(

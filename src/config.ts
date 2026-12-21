@@ -7,6 +7,13 @@ export const config = {
 
 	/** Refuel when docked and fuel is below this fraction of the tank. */
 	refuelBelow: 0.8,
+	/**
+	 * Fuel tax differs a lot by station. Where fuel (tax included) costs over
+	 * `fuelPriceMargin` more than at another station within `maxJumps`, only
+	 * top up to `fuelReserve` of the tank (nothing if above it).
+	 */
+	fuelPriceMargin: 0.25,
+	fuelReserve: 0.5,
 	/** Repair when docked and hull is below this fraction. */
 	repairBelow: 1,
 

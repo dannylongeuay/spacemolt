@@ -251,6 +251,18 @@ right after a restart.
   `haulCheckMs` (30 min) they look for a station in range that now bids for
   what they stored.
 
+## Fuel
+
+Fuel tax differs a lot by station: from half the fuel price to more than
+the fuel itself. Every refuel records what a unit cost at that station, tax
+included (shared by all players, this run). Docked below `refuelBelow` (80%)
+of the tank, a player fills up, unless fuel here costs over
+`fuelPriceMargin` (25%) more than at another station within `maxJumps`:
+then it doesn't refuel above `fuelReserve` (half a tank) and tops up only to
+it below, leaving the rest for the cheap station. Stations it never refuelled
+at are tried, so their price becomes known. Running short mid-route still
+refuels in full wherever it is.
+
 ## Reach
 
 A player that finds nothing to do looks further afield, and gets less picky,
@@ -357,8 +369,9 @@ Every `ledgerEveryMs` (15 min) each player's action log from the server
 (`get_action_log`: trades, repairs, fees, fines, taxes, fights, missions) is
 mirrored into `player_actions`; the first sync backfills the newest 1000
 entries. It records what the server did to the player, not only what the bots
-decided, so unexplained credit changes can be traced. Taxes, fines, fees and
-losses also get a log line each.
+decided, so unexplained credit changes can be traced. Taxes, fines and
+losses (a destroyed ship) also get a log line each; routine refuels and
+repairs don't.
 
 ```sql
 SELECT created_at, event_type, summary, data FROM player_actions

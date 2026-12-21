@@ -1,9 +1,9 @@
 import type { Account } from "@spacemolt/lib";
 import { config } from "./config.ts";
 import { type Commands, MissionDesk } from "./desk.ts";
-import { errMsg, log } from "./log.ts";
+import { errMsg, log, logChanged } from "./log.ts";
 import type { Memory, PoiInfo } from "./memory.ts";
-import { chartCurrentSystem, dockAt, goToPoi } from "./nav.ts";
+import { chartCurrentSystem, dockAt, goToPoi, refuel } from "./nav.ts";
 import type { Profile } from "./players.ts";
 import type { Catalog } from "./trade.ts";
 
@@ -70,12 +70,63 @@ export class Pilot {
 				.catch((err) => log.info(`repair: ${errMsg(err)}`));
 			if (r) log.info(`repaired hull (${r.delta?.details?.cost ?? "?"}cr)`);
 		}
-		if (ship && ship.fuel < ship.max_fuel * config.refuelBelow) {
-			const r = await this.s
-				.refuel({})
-				.catch((err) => log.info(`refuel: ${errMsg(err)}`));
-			if (r) log.info(`refuelled (${r.delta?.details?.cost ?? "?"}cr)`);
+		if (ship && ship.fuel < ship.max_fuel * config.refuelBelow)
+			await this.refuelHere().catch((err) =>
+				log.info(`refuel: ${errMsg(err)}`),
+			);
+	}
+
+	/**
+	 * Refuel here, unless fuel (tax included) is known to cost over
+	 * `fuelPriceMargin` more here than at another station within reach:
+	 * then only top up to `fuelReserve` of the tank (nothing if above it),
+	 * and fill up where it is cheap. Stations never refuelled at are tried,
+	 * so their price becomes known.
+	 */
+	async refuelHere(): Promise<void> {
+		const ship = this.account.ship;
+		const base = this.dockedBase;
+		if (!ship || !base) return;
+		const price = this.memory.fuelPrice(base);
+		const cheaper = price === undefined ? undefined : this.cheapestFuel(base);
+		if (
+			price !== undefined &&
+			cheaper &&
+			price > cheaper.price * (1 + config.fuelPriceMargin)
+		) {
+			const reserve = Math.ceil(ship.max_fuel * config.fuelReserve);
+			const where = `fuel costs ${price.toFixed(1)}cr/unit here vs ${cheaper.price.toFixed(1)}cr at ${cheaper.poi.name}`;
+			if (ship.fuel >= reserve) {
+				logChanged(
+					"fuel",
+					`${where}: not refuelling (${ship.fuel}/${ship.max_fuel})`,
+				);
+				return;
+			}
+			log.info(`${where}: topping up to ${reserve} only`);
+			await refuel(this.account, this.memory, reserve - ship.fuel);
+			return;
 		}
+		await refuel(this.account, this.memory);
+	}
+
+	/** The station within `maxJumps` (not `except`) with the cheapest known fuel. */
+	private cheapestFuel(
+		except: string,
+	): { poi: PoiInfo; price: number } | undefined {
+		const dist = this.memory.distances(
+			this.here ?? this.home,
+			this.profile.maxJumps,
+		);
+		let best: { poi: PoiInfo; price: number } | undefined;
+		for (const poi of this.memory.pois()) {
+			if (!poi.baseId || poi.baseId === except) continue;
+			if (!dist.has(poi.systemId) || !this.memory.canDock(poi.baseId)) continue;
+			const price = this.memory.fuelPrice(poi.baseId);
+			if (price !== undefined && (!best || price < best.price))
+				best = { poi, price };
+		}
+		return best;
 	}
 
 	/**

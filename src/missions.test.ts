@@ -3,6 +3,7 @@ import type { Account } from "@spacemolt/lib";
 import type { Active } from "./desk.ts";
 import { Memory, World } from "./memory.ts";
 import { MissionBot } from "./missions.ts";
+import { goToPoi } from "./nav.ts";
 import { Pilot } from "./pilot.ts";
 import type { Profile } from "./players.ts";
 import type { Catalog } from "./trade.ts";
@@ -254,5 +255,83 @@ describe("trader", () => {
 		expect(w.memory.market("base_b", 120_000)?.get("gadget")?.ask).toBe(5);
 		expect(w.memory.market("base_b", 30_000)).toBeUndefined();
 		expect(w.memory.marketReadAt("base_b")).toBe(at);
+	});
+});
+
+describe("fuel", () => {
+	const setup = (fuel: number) => {
+		const w = fakeWorld();
+		const ship = w.pilot.account.ship as { fuel: number; max_fuel: number };
+		ship.fuel = fuel;
+		const refuels: unknown[] = [];
+		w.handlers.refuel = (args) => {
+			refuels.push(args);
+			const units = (args as { quantity?: number }).quantity ?? 100 - fuel;
+			return {
+				structuredContent: {},
+				delta: {
+					details: {
+						cost: units * 3,
+						market_cost: units * 2,
+						tax_amount: units,
+						fuel: units,
+					},
+				},
+			};
+		};
+		return { ...w, refuels };
+	};
+
+	test("unknown price: fills up, and learns the price with tax", async () => {
+		const w = setup(60);
+		await w.pilot.refuelHere();
+		expect(w.refuels).toEqual([{}]);
+		expect(w.memory.fuelPrice("base_a")).toBe(3);
+	});
+
+	test("dear here, cheap next door: skips above the reserve", async () => {
+		const w = setup(60);
+		w.memory.recordFuelPrice("base_a", 4);
+		w.memory.recordFuelPrice("base_b", 2);
+		await w.pilot.refuelHere();
+		expect(w.refuels).toHaveLength(0);
+	});
+
+	test("dear here, below the reserve: tops up to it only", async () => {
+		const w = setup(30);
+		w.memory.recordFuelPrice("base_a", 4);
+		w.memory.recordFuelPrice("base_b", 2);
+		await w.pilot.refuelHere();
+		expect(w.refuels).toEqual([{ quantity: 20 }]);
+	});
+
+	test("cheapest known here: fills up", async () => {
+		const w = setup(60);
+		w.memory.recordFuelPrice("base_a", 2);
+		w.memory.recordFuelPrice("base_b", 4);
+		await w.pilot.refuelHere();
+		expect(w.refuels).toEqual([{}]);
+	});
+});
+
+describe("navigation", () => {
+	test("already_here from the server counts as arrival", async () => {
+		const w = fakeWorld();
+		let refreshed = 0;
+		const account = w.pilot.account as unknown as {
+			location: { system_id: string; poi_id: string; docked_at?: string };
+			refresh: () => Promise<void>;
+		};
+		account.location = { system_id: "a", poi_id: "belt_a" };
+		account.refresh = async () => {
+			refreshed++;
+		};
+		w.handlers.travel = () => {
+			throw Object.assign(new Error("You are already in Ashford."), {
+				code: "already_here",
+			});
+		};
+		await goToPoi(w.pilot.account, w.memory, "st_a");
+		expect(refreshed).toBe(1);
 	});
 });

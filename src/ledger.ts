@@ -13,11 +13,14 @@ export interface ActionEntry {
 }
 
 /**
- * Entries worth a log line of their own: money going out that no bot
- * decision accounts for (taxes, fines, fees, losses).
+ * Entry types worth a log line of their own: money going out that no bot
+ * decision accounts for (taxes, fines, losses), matched on the type only:
+ * routine summaries mention tax too (every refuel does).
  */
 const NOTABLE =
-	/tax|fine|fee|bounty|insur|toll|rent|upkeep|debt|loss|lost|destroy|seiz|confiscat|penalt|death|respawn/i;
+	/^tax\.|fine|insur|upkeep|debt|seiz|confiscat|penalt|destroyed|respawn/i;
+/** Routine costs the bots log themselves. */
+const ROUTINE = new Set(["ship.refuel", "credits.service_fee"]);
 
 /**
  * Mirrors a player's action log (every trade, repair, fee, fine, tax and
@@ -95,7 +98,7 @@ export class Ledger {
 		this.save(fresh);
 		log.info(`action log: ${fresh.length} new entries (${tally(fresh)})`);
 		for (const e of fresh)
-			if (NOTABLE.test(e.eventType) || NOTABLE.test(e.summary))
+			if (!ROUTINE.has(e.eventType) && NOTABLE.test(e.eventType))
 				log.info(`action log: ${e.createdAt} ${e.eventType}: ${e.summary}`);
 		return fresh;
 	}

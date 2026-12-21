@@ -67,7 +67,11 @@ export async function goToSystem(
 	for (const hop of plan.route) {
 		if (hop.system_id === account.location?.system_id) continue;
 		log.info(`jumping to ${hop.name}`);
-		await account.commands.spacemolt.jump({ id: hop.system_id });
+		try {
+			await account.commands.spacemolt.jump({ id: hop.system_id });
+		} catch (err) {
+			if (!(await alreadyThere(account, err))) throw err;
+		}
 	}
 	if (!memory.system(systemId)) await chartCurrentSystem(account, memory);
 }
@@ -86,7 +90,9 @@ async function refuelOrTow(account: Account, memory: Memory): Promise<void> {
 		log.warn(`low on fuel: refuelling at ${station.name}`);
 		if (account.location?.poi_id !== station.id) {
 			log.info(`travelling to ${station.name}`);
-			await s.travel({ id: station.id });
+			await s.travel({ id: station.id }).catch(async (err) => {
+				if (!(await alreadyThere(account, err))) throw err;
+			});
 		}
 		await dockAt(account, memory, station);
 	} else if (!account.location?.docked_at) {
@@ -107,8 +113,51 @@ async function refuelOrTow(account: Account, memory: Memory): Promise<void> {
 			throw new Error("the tow didn't arrive; still stranded");
 		log.info(`towed to ${account.location.docked_at}`);
 	}
-	const r = await s.refuel({});
-	log.info(`refuelled (${r.delta?.details?.cost ?? "?"}cr)`);
+	await refuel(account, memory);
+}
+
+/**
+ * Refuel at the docked station (`quantity` units, else a full tank), and
+ * remember what a unit cost there, tax included: fuel tax differs a lot by
+ * station (from half to more than the fuel itself), see `Pilot.refuelHere`.
+ */
+export async function refuel(
+	account: Account,
+	memory: Memory,
+	quantity?: number,
+): Promise<void> {
+	const before = account.ship?.fuel ?? 0;
+	const r = await account.commands.spacemolt.refuel(
+		quantity ? { quantity } : {},
+	);
+	const d = r.delta?.details as
+		| {
+				cost?: number;
+				market_cost?: number;
+				tax_amount?: number;
+				fuel?: number;
+				fuel_now?: number;
+		  }
+		| undefined;
+	const units =
+		d?.fuel_now !== undefined ? d.fuel_now - before : (d?.fuel ?? 0);
+	const cost = d?.cost ?? (d?.market_cost ?? 0) + (d?.tax_amount ?? 0);
+	const base = account.location?.docked_at;
+	if (base && units > 0 && cost > 0) memory.recordFuelPrice(base, cost / units);
+	log.info(
+		`refuelled${units > 0 ? ` ${units} units` : ""} (${cost || "?"}cr${d?.tax_amount ? `, ${d.tax_amount}cr of it tax` : ""})`,
+	);
+}
+
+/**
+ * The server says the ship is already where it was sent: the cached state
+ * missed a move (e.g. a jump that landed just as the bot restarted, or a
+ * reply that timed out). Re-read the state and carry on.
+ */
+async function alreadyThere(account: Account, err: unknown): Promise<boolean> {
+	if ((err as { code?: string }).code !== "already_here") return false;
+	await account.refresh().catch(() => {});
+	return true;
 }
 
 /** Travel to a POI (jumping systems first when needed). */
@@ -126,6 +175,7 @@ export async function goToPoi(
 	try {
 		await account.commands.spacemolt.travel({ id: poiId });
 	} catch (err) {
+		if (await alreadyThere(account, err)) return;
 		// A mobile station moves between systems: stop picking it here until
 		// a chart shows where it went.
 		if ((err as { code?: string }).code === "invalid_poi") {

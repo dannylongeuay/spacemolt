@@ -97,7 +97,12 @@ async function refuelOrTow(account: Account, memory: Memory): Promise<void> {
 			`out of fuel with no station here: called a tow (${r?.message ?? "no reply"}); waiting ${wait}s`,
 		);
 		await new Promise((done) => setTimeout(done, wait * 1000));
-		await s.get_location().catch(() => {});
+		// The tow moves the ship without updating the cached state: re-read
+		// it (a few times, in case the tug is late).
+		for (let i = 0; i < 6 && !account.location?.docked_at; i++) {
+			if (i) await new Promise((done) => setTimeout(done, 15_000));
+			await account.refresh().catch(() => {});
+		}
 		if (!account.location?.docked_at)
 			throw new Error("the tow didn't arrive; still stranded");
 		log.info(`towed to ${account.location.docked_at}`);
@@ -165,6 +170,11 @@ export async function dockAt(
 	} catch (err) {
 		const msg = err instanceof Error ? err.message : String(err);
 		const code = (err as { code?: string }).code;
+		// Docked already (the cached state missed it, e.g. after a tow).
+		if (code === "already_docked") {
+			await account.refresh().catch(() => {});
+			return;
+		}
 		if (
 			station.baseId &&
 			(code === "access_denied" || /access denied/i.test(msg))

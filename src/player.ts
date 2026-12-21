@@ -85,6 +85,9 @@ export class Player {
 				}
 				log.error(`${err instanceof Error ? err.message : err}${code}`);
 				await sleep(config.errorBackoffMs, this.signal);
+				// The cached state may be stale (e.g. a tow moved the ship
+				// without a push): re-read it so the next step isn't the same mistake.
+				await this.account.refresh().catch(() => {});
 			}
 		}
 		log.info("stopped");

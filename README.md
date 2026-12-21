@@ -224,7 +224,9 @@ For a `miner` profile:
    `hullMinGain` and pays back within `maxPaybackHours`. The build runs while
    it mines; once built it flies there, moves its modules across (uninstall ->
    `switch_ship` -> withdraw from storage -> install) and leaves the old ship
-   stored at that station.
+   stored at that station. A finished ship is found in the fleet (`list_ships`:
+   any stored hull bigger than the current one), not the commission list,
+   which drops delivered commissions.
 
 Ctrl+C finishes the current action and stops. Shared tunables are in
 `src/config.ts`; per-player settings in `src/players.ts`.

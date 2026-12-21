@@ -116,35 +116,44 @@ export class Shipyard {
 					.catch(() => undefined)
 			)?.structuredContent?.commissions ?? [];
 
-		// Ready = its built ship exists in our fleet and isn't the one we fly.
-		// (Finished commissions may stay listed after the swap.)
-		const fleet = commissions.some((c) => c.built_ship_id)
-			? ((await this.cmd.spacemolt_ship.list_ships().catch(() => undefined))
-					?.structuredContent?.ships ?? [])
-			: [];
-		// Only hulls bigger than the current one, so an older commissioned ship
-		// left stored after a later upgrade isn't swapped back to.
+		// Ready = a stored ship in our fleet with a bigger hull than the one we
+		// fly. The fleet is the source of truth: a delivered commission drops
+		// off commission_status, so looking only there missed a finished
+		// Dividend and commissioned a second one. (Only bigger hulls, so an
+		// older ship left stored after a later upgrade isn't swapped back to.)
+		const fleet =
+			(await this.cmd.spacemolt_ship.list_ships().catch(() => undefined))
+				?.structuredContent?.ships ?? [];
 		const currentCargo =
 			this.shipClass(this.account.ship?.class_id)?.cargo_capacity ?? 0;
-		const ready = commissions.find(
-			(c) =>
-				fleet.some((s) => s.ship_id === c.built_ship_id && !s.is_active) &&
-				(this.shipClass(c.ship_class_id)?.cargo_capacity ?? 0) > currentCargo,
-		);
-		if (ready?.built_ship_id) {
-			if (ready.base_id === here) {
-				await this.swapTo(ready.built_ship_id, ready.ship_class_id);
+		const ready = fleet
+			.filter(
+				(s) =>
+					!s.is_active &&
+					s.location_base_id &&
+					(this.shipClass(s.class_id)?.cargo_capacity ?? 0) > currentCargo,
+			)
+			.sort(
+				(a, b) =>
+					(this.shipClass(b.class_id)?.cargo_capacity ?? 0) -
+					(this.shipClass(a.class_id)?.cargo_capacity ?? 0),
+			)[0];
+		if (ready?.location_base_id) {
+			if (ready.location_base_id === here) {
+				await this.swapTo(ready.ship_id, ready.class_id);
 				return;
 			}
-			const poi = this.memory.pois().find((p) => p.baseId === ready.base_id);
+			const poi = this.memory
+				.pois()
+				.find((p) => p.baseId === ready.location_base_id);
 			if (poi) {
 				log.info(
-					`commissioned ${ready.ship_class_id} is ready at ${poi.name}; going there`,
+					`stored ${ready.class_id} is ready at ${poi.name}; going there`,
 				);
 				return poi;
 			}
 			logChanged(
-				`commissioned ${ready.ship_class_id} is ready at ${ready.base_name ?? ready.base_id}, which isn't charted yet`,
+				`stored ${ready.class_id} is ready at ${ready.location_base_id}, which isn't charted yet`,
 			);
 			return;
 		}

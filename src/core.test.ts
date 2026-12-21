@@ -61,7 +61,9 @@ describe("World and Memory", () => {
 		dean.recordPrice("iron_ore", 7);
 		expect(solo.price("iron_ore")).toBe(7);
 		expect(solo.stationOfBase("base_b")?.name).toBe("B");
-		dean.recordBids("base_b", [{ itemId: "iron_ore", price: 9, quantity: 5 }]);
+		dean.recordMarket("base_b", [
+			{ itemId: "iron_ore", ask: 0, askQty: 0, bid: 9, bidQty: 5 },
+		]);
 		expect(solo.bid("base_b", "iron_ore", 60_000)?.price).toBe(9);
 	});
 

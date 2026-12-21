@@ -9,6 +9,7 @@ import { Pilot } from "./pilot.ts";
 import { Player } from "./player.ts";
 import { bootstrapGoal, players } from "./players.ts";
 import { Store } from "./store.ts";
+import { Trader } from "./trader.ts";
 import type { Catalog } from "./trade.ts";
 import { miningPower } from "./upgrade.ts";
 
@@ -147,8 +148,28 @@ for (const account of accounts) {
 			: profile.role === "hunter"
 				? new CombatBot(pilot)
 				: new MissionBot(pilot);
-	/** Until when a mission runner mines as fallback work. */
+	/** Until when a mission runner does fallback work, and which. */
 	let fallbackUntil = 0;
+	let fallbackKind: "trading" | "mining" = "mining";
+	const fallbackMining = () =>
+		fallbackKind === "mining" && Date.now() < fallbackUntil;
+	const credits = () => account.credits ?? 0;
+	const goal = bootstrapGoal(profile);
+	/** Credits a role never trades below: less would send it back to bootstrapping. */
+	const floor =
+		config.creditReserve + Math.ceil(goal * config.rebootstrapBelow);
+	const trader = new Trader(pilot, {
+		range: () =>
+			role instanceof MissionBot ? role.workRange : profile.maxJumps,
+		budget: () =>
+			role instanceof MissionBot
+				? Math.min(credits() - floor, credits() * config.tradeBudgetShare)
+				: 0,
+	});
+	// A miner hauls the ore it stored to stations that start bidding for it.
+	if (role === miner) miner.hauler = trader;
+	const trading = () =>
+		!!trader.plan || (fallbackKind === "trading" && Date.now() < fallbackUntil);
 	if (role !== miner) {
 		// Mining contracts never take every slot: the role needs room.
 		miner.contracts.keepFree = () => config.contractOpenSlots;
@@ -156,33 +177,59 @@ for (const account of accounts) {
 		if (profile.role === "hunter") miner.buyHulls = () => false;
 		// Bootstrapping: reinvest in mining at first, then save towards the
 		// goal once halfway there, so the player actually reaches it. Mining
-		// as fallback work spends nothing on mining kit.
-		const goal = bootstrapGoal(profile);
+		// as fallback work spends at most `fallbackSpendShare` of the credits on
+		// mining kit, never going below the goal (nothing if short of money).
 		miner.reserve = () =>
-			Date.now() < fallbackUntil
-				? Number.POSITIVE_INFINITY
-				: (account.credits ?? 0) >= goal * config.bootstrapSaveFrom
+			fallbackMining()
+				? Math.max(goal, credits() * (1 - config.fallbackSpendShare))
+				: credits() >= goal * config.bootstrapSaveFrom
 					? goal
 					: config.creditReserve;
 	}
-	// A mission runner with no missions to run mines (and works mining
-	// contracts) for a while instead of waiting.
-	if (role instanceof MissionBot)
-		role.fallback = () => {
+	if (role instanceof MissionBot) {
+		// A mission runner with no missions to run trades for a while, else
+		// mines (and works mining contracts), instead of waiting.
+		role.fallback = async () => {
+			const minutes = config.fallbackWorkMs / 60_000;
+			if (await trader.ready()) {
+				fallbackKind = "trading";
+				fallbackUntil = Date.now() + config.fallbackWorkMs;
+				log.info(
+					`no missions to run; trading for up to ${minutes} min meanwhile`,
+				);
+				return true;
+			}
 			if (miningPower(account, catalog) === 0) return false;
+			fallbackKind = "mining";
 			fallbackUntil = Date.now() + config.fallbackWorkMs;
-			log.info(
-				`no missions to run; mining for ${config.fallbackWorkMs / 60_000} min meanwhile`,
-			);
+			log.info(`no missions to run; mining for ${minutes} min meanwhile`);
 			return true;
 		};
-	// Fallback mining just mines: no touring boards for mining contracts.
-	if (role instanceof MissionBot)
-		miner.tourBoards = () => Date.now() >= fallbackUntil;
+		// Fallback mining just mines: no touring boards for mining contracts.
+		miner.tourBoards = () => !fallbackMining();
+	}
 	const work =
 		role instanceof MissionBot
 			? {
-					step: () => (Date.now() < fallbackUntil ? miner.step() : role.step()),
+					step: async () => {
+						// A run under way is finished even past the window: its
+						// goods are aboard. Then the next run, while the window lasts.
+						if (trading()) {
+							if (await trader.ready()) {
+								await trader.step();
+								return;
+							}
+							fallbackUntil = 0;
+							log.info("no trade runs worth making; back to missions");
+						}
+						await (fallbackMining() ? miner.step() : role.step());
+					},
+					label: () =>
+						trading()
+							? "trading"
+							: fallbackMining()
+								? "fallback mining"
+								: profile.role,
 				}
 			: role;
 	// Bootstrapping also takes the starter jobs (market practice, visits)
@@ -196,7 +243,9 @@ for (const account of accounts) {
 						if (!(await starter.tryStep())) await miner.step();
 					},
 				};
-	const p = new Player(account, profile, bootstrap, work, abort.signal);
+	const p = new Player(account, profile, bootstrap, work, abort.signal, (s) =>
+		memory.enqueue((st) => st.saveStats(s)),
+	);
 	seats.push({
 		run: () => withPlayer(player, () => p.run()),
 		flush: () => memory.flush(),

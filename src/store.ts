@@ -2,6 +2,7 @@ import { SQL } from "bun";
 import { log } from "./log.ts";
 import type { Deposit, PoiInfo, SystemInfo } from "./memory.ts";
 import { migrate } from "./migrations.ts";
+import type { StatsSample } from "./stats.ts";
 
 /** Everything the bot knows about the world, as loaded from the store. */
 export interface WorldSnapshot {
@@ -46,6 +47,7 @@ export interface PlayerPersistence {
 	saveMiningSpeed(power: number, secsPerUnit: number): Promise<void>;
 	saveRun(run: MiningRun): Promise<void>;
 	saveBoardRead(key: string, at: number): Promise<void>;
+	saveStats(s: StatsSample): Promise<void>;
 }
 
 const ts = (ms: number) => new Date(ms);
@@ -240,6 +242,15 @@ export class PlayerStore implements PlayerPersistence {
 			VALUES (${this.player}, ${power}, ${secsPerUnit})
 			ON CONFLICT (player, power) DO UPDATE SET
 				secs_per_unit = EXCLUDED.secs_per_unit, updated_at = now()`;
+	}
+
+	async saveStats(s: StatsSample): Promise<void> {
+		await this.sql`
+			INSERT INTO player_stats
+				(player, sampled_at, period_ms, credits, credits_delta, idle_ms, errors, activity)
+			VALUES (${this.player}, ${ts(s.sampledAt)}, ${s.periodMs}, ${s.credits},
+				${s.creditsDelta}, ${s.idleMs}, ${s.errors}, ${this.sql.json(s.activity)})
+			ON CONFLICT (player, sampled_at) DO NOTHING`;
 	}
 
 	async saveRun(run: MiningRun): Promise<void> {

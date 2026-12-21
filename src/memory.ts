@@ -46,6 +46,18 @@ interface WorldData {
 	empires: Record<string, string>;
 }
 
+/**
+ * An item on a station's market: the lowest ask and highest bid, with the
+ * quantity offered at that price (0 when there is none).
+ */
+export interface Quote {
+	itemId: string;
+	ask: number;
+	askQty: number;
+	bid: number;
+	bidQty: number;
+}
+
 /** Key for a set of filtered resources: sorted ids joined by ",". */
 export const filterKey = (filters: Iterable<string>): string =>
 	[...filters].sort().join(",");
@@ -97,10 +109,10 @@ export class World {
 	};
 	/** POIs found missing from where they were charted, until when. */
 	private readonly gone = new Map<string, number>();
-	/** Best bid per item at each station, as last seen there (this run). */
-	private readonly bids = new Map<
+	/** Each station's market (best ask and bid per item), as last read (this run). */
+	private readonly markets = new Map<
 		string,
-		Map<string, { price: number; quantity: number; at: number }>
+		{ at: number; items: Map<string, Quote> }
 	>();
 	private readonly queue = new WriteQueue<WorldPersistence>();
 
@@ -226,23 +238,33 @@ export class World {
 		return this.data.prices[itemId]?.price;
 	}
 
-	/** Replace what a station was seen bidding (items with a buy order). */
-	recordBids(
-		baseId: string,
-		bids: { itemId: string; price: number; quantity: number }[],
-	): void {
-		const at = Date.now();
-		this.bids.set(baseId, new Map(bids.map((b) => [b.itemId, { ...b, at }])));
+	/** Replace what a station's market was seen offering and bidding. */
+	recordMarket(baseId: string, quotes: Quote[]): void {
+		this.markets.set(baseId, {
+			at: Date.now(),
+			items: new Map(quotes.map((q) => [q.itemId, q])),
+		});
 	}
 
-	/** A station's bid for an item, if seen within `maxAgeMs`. */
+	/** A station's market, if read within `maxAgeMs`. */
+	market(
+		baseId: string,
+		maxAgeMs: number,
+	): ReadonlyMap<string, Quote> | undefined {
+		const m = this.markets.get(baseId);
+		return m && Date.now() - m.at <= maxAgeMs ? m.items : undefined;
+	}
+
+	/** A station's best bid for an item, if seen within `maxAgeMs`. */
 	bid(
 		baseId: string,
 		itemId: string,
 		maxAgeMs: number,
 	): { price: number; quantity: number } | undefined {
-		const b = this.bids.get(baseId)?.get(itemId);
-		return b && Date.now() - b.at <= maxAgeMs ? b : undefined;
+		const q = this.market(baseId, maxAgeMs)?.get(itemId);
+		return q && q.bid > 0 && q.bidQty > 0
+			? { price: q.bid, quantity: q.bidQty }
+			: undefined;
 	}
 
 	/**
@@ -367,11 +389,15 @@ export class Memory {
 		return this.world.price(itemId);
 	}
 
-	recordBids(
+	recordMarket(baseId: string, quotes: Quote[]): void {
+		this.world.recordMarket(baseId, quotes);
+	}
+
+	market(
 		baseId: string,
-		bids: { itemId: string; price: number; quantity: number }[],
-	): void {
-		this.world.recordBids(baseId, bids);
+		maxAgeMs: number,
+	): ReadonlyMap<string, Quote> | undefined {
+		return this.world.market(baseId, maxAgeMs);
 	}
 
 	bid(

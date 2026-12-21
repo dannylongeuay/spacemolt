@@ -3,7 +3,7 @@ import { config } from "./config.ts";
 import { MiningContracts } from "./contracts.ts";
 import { Economy } from "./economy.ts";
 import { MiningHulls, Shipyard } from "./hull.ts";
-import { errMsg, log, sleep } from "./log.ts";
+import { errMsg, log } from "./log.ts";
 import { filterKey, type Memory, type PoiInfo } from "./memory.ts";
 import {
 	chartCurrentSystem,
@@ -17,7 +17,9 @@ import { Perf } from "./perf.ts";
 import type { Pilot } from "./pilot.ts";
 import type { Profile } from "./players.ts";
 import { Reach } from "./reach.ts";
+import { idle } from "./stats.ts";
 import { type Catalog, recordMarketPrices, sellCargo } from "./trade.ts";
+import type { Trader } from "./trader.ts";
 import { applyUpgrades, miningPower } from "./upgrade.ts";
 
 /** Belts the bot can mine with a mining laser. */
@@ -56,6 +58,11 @@ export class MinerBot {
 	buyHulls: () => boolean = () => true;
 	/** Mining contracts taken from mission boards. */
 	readonly contracts: MiningContracts;
+	/** Hauls stored ore to stations that bid for it (miners; see index.ts). */
+	hauler?: Trader;
+	private haulCheckedAt = 0;
+	/** Best bid per item at stations in range, this step (see `bestBid`). */
+	private bids?: Map<string, number>;
 	/**
 	 * Range beyond the profile's, grown while loads find no buyers or there
 	 * is no ore to mine (see `Reach`).
@@ -91,6 +98,7 @@ export class MinerBot {
 			() => this.knownBelts(),
 			(poi) => this.hopsToSell(poi),
 			(id) => this.contracts.bonus(id),
+			(id) => this.bestBid(id),
 		);
 		this.contracts = new MiningContracts(pilot, () => this.minableOres());
 		this.shipyard = new Shipyard(
@@ -422,10 +430,49 @@ export class MinerBot {
 	}
 
 	/** One decision: sell, re-fit, mine, explore or wait. */
+	/**
+	 * Best bid for an item at stations in range seen within
+	 * `sellBidsMaxAgeMs`: 0 if those markets don't bid for it, undefined if
+	 * none was read (cached for the step: belts and upgrades ask often).
+	 */
+	private bestBid(itemId: string): number | undefined {
+		if (!this.bids) {
+			const bids = new Map<string, number>();
+			for (const poi of this.stationsInRange())
+				for (const q of this.memory
+					.market(poi.baseId as string, config.sellBidsMaxAgeMs)
+					?.values() ?? [])
+					if (q.bid > (bids.get(q.itemId) ?? 0)) bids.set(q.itemId, q.bid);
+			this.bids = bids;
+		}
+		// No market read lately: no judgement either way.
+		return this.bids.size ? (this.bids.get(itemId) ?? 0) : undefined;
+	}
+
+	/**
+	 * Haul stored ore to a station that bids for it, when the hold is empty:
+	 * a run under way first, else a new one every `haulCheckMs`. Returns
+	 * whether it took the step.
+	 */
+	private async haul(): Promise<boolean> {
+		const hauler = this.hauler;
+		if (!hauler) return false;
+		if (!hauler.plan) {
+			if (this.sellableCargo > 0) return false;
+			if (Date.now() - this.haulCheckedAt < config.haulCheckMs) return false;
+			this.haulCheckedAt = Date.now();
+			if (!(await hauler.ready())) return false;
+		}
+		await hauler.step();
+		return true;
+	}
+
 	async step(): Promise<void> {
+		this.bids = undefined;
 		const loc = this.account.location;
 		if (loc?.system_id && !this.memory.system(loc.system_id))
 			await chartCurrentSystem(this.account, this.memory);
+		if (await this.haul()) return;
 
 		// Hold has cargo worth selling, or the ship needs service: head to a station.
 		const s = this.account.ship;
@@ -440,7 +487,7 @@ export class MinerBot {
 			await this.serviceAtStation();
 			if (this.cargoFull) {
 				log.warn("cargo still full after selling; waiting");
-				await sleep(config.idleWaitMs, this.signal);
+				await idle(config.idleWaitMs, this.signal);
 			}
 			return;
 		}
@@ -454,7 +501,7 @@ export class MinerBot {
 				await this.serviceAtStation();
 				if (miningPower(this.account, this.catalog) === 0) {
 					log.warn("still no usable mining module; waiting");
-					await sleep(config.idleWaitMs, this.signal);
+					await idle(config.idleWaitMs, this.signal);
 				}
 				return;
 			}
@@ -518,7 +565,7 @@ export class MinerBot {
 				log.info("no minable ore known; docking and waiting");
 				await this.dockNearest();
 				if (this.sellableCargo > 0) await this.serviceAtStation();
-				await sleep(config.idleWaitMs, this.signal);
+				await idle(config.idleWaitMs, this.signal);
 				return;
 		}
 	}

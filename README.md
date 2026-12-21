@@ -82,7 +82,11 @@ Keeps its 5 mission slots full of contracts that point the same way:
    while bootstrapping, see above).
    Cargo no active mission needs is sold.
 3. **Stock up**: goods a delivery needs and does not provide are bought here,
-   if they cost less than the reward; otherwise the mission is abandoned.
+   if they cost less than the reward. Goods not sold here are bought at the
+   cheapest charted station in range seen selling them (within
+   `sourceMarketMaxAgeMs`, 2h): it flies there first as a pickup stop, and
+   the detour counts against the mission's deadline and pay. With no source
+   at all, the mission is abandoned.
 4. **Fly** to the nearest unfinished objective and dock there. With nothing
    doable, it checks the next known station's board in range, else charts the
    nearest uncharted policed system in range, else waits.
@@ -93,6 +97,9 @@ so it doesn't bounce between the nearest such stops. Missions it didn't take
 from a board this run (storyline jobs accepted as "next in chain", or ones
 held over from an earlier run) are checked once against the board rules and
 dropped if it can't do them, so they don't hold a slot forever.
+
+Wealth widens the range (`wealthRange`): +2 jumps from 25k credits, +4 from
+100k, on top of `maxJumps` and reach (not while bootstrapping).
 
 ## Explorer
 
@@ -118,7 +125,12 @@ booster and repair kits, then:
    shields), in a free slot or replacing the weakest fitted one; the best
    by strength per credit that adds `combatUpgradeMinGain` (10%) and passes
    the fit check is bought, and the old module sold. Ammo-fed weapons are
-   skipped. At a shipyard it commissions a bare hull of its empire that
+   skipped. Shields count `combatShieldWeight` (1.5) times their points,
+   since they recharge for free and hull costs repairs, and a weapon's damage
+   counts `combatReachWeight` (25%) more per point of reach above 1, since
+   it starts hitting sooner. When nothing worth having that it can afford is
+   sold where it docks, it checks the `armoryShops` (6) nearest charted
+   stations in range and flies to the best one (once per station and module). At a shipyard it commissions a bare hull of its empire that
    carries its modules and adds `combatHullMinGain` (50%) strength, then
    fetches it and moves everything across, like the miner's hulls. It
    never spends below the line that would send it back to bootstrapping.
@@ -202,9 +214,33 @@ contracts and market practice left from bootstrapping don't count as work),
 the tour is dry: it charts unknown systems out to its widened range first,
 re-reads boards only every `dryBoardRefreshMs` (45 min) instead of circling
 the same empty ones, and in between mines (and works mining contracts) for
-`fallbackWorkMs` (30 min) at a time instead of waiting. Mining as fallback
-work spends nothing on mining kit and skips the miner's tours of other
-boards for mining contracts: it just mines.
+`fallbackWorkMs` (30 min) at a time instead of waiting. Fallback work is
+**trading** if a run is worth it (see below), else mining. Mining as fallback
+work spends at most `fallbackSpendShare` (5%) of its credits on mining kit,
+never going below the bootstrap goal (so a player short of money spends
+nothing), and skips the miner's tours of other boards for mining contracts:
+it just mines.
+
+## Trading
+
+`src/trader.ts` plans station-to-station runs from the markets every player
+has read (the shared `World` keeps each station's best ask and bid per item),
+reading charted stations' markets remotely when it has nothing recent
+(`tradeMarketMaxAgeMs`, 20 min) among the `tradeStations` (12) nearest
+stations in range. A run buys at one station's ask and sells into a bid at
+another, or hauls goods the player stored earlier to a station that bids for
+them, and must clear `tradeMinProfit` (500cr) after `tradeJumpCost` (100cr)
+per jump; the best profit per jump wins. Contraband is never traded. Each
+step flies one leg: buy (re-checking the ask on arrival) or withdraw, then
+sell into the bid; anything the bid no longer takes is listed or stored.
+
+- **Mission runners** trade as fallback work, spending at most
+  `tradeBudgetShare` (25%) of their credits on a load and never going below
+  the line that would send them back to bootstrapping. A run under way is
+  finished even past the fallback window.
+- **Miners** haul only stored ore (no buying): with an empty hold, every
+  `haulCheckMs` (30 min) they look for a station in range that now bids for
+  what they stored.
 
 ## Reach
 
@@ -233,8 +269,10 @@ For a `miner` profile:
 1. **Find ore**: picks the known asteroid belt within `maxJumps` of its home
    system (only in its empire's policed space) with the best
    expected credits per hour: measured mining speed and the belt's round trip
-   to a station, times the value of the ore mix actually mined there (priced
-   at the latest market asks, minus ores the fitted filters reject). It
+   to a station, times the value of the ore mix actually mined there, minus
+   ores the fitted filters reject. Ore is priced at the best bid seen at a
+   station in range (`sellBidsMaxAgeMs`); ore none of those markets bids for
+   is worth `unbidValueShare` (20%) of its last price, so it mines what sells. It
    charts unknown systems and belts as it goes. Without a survey scanner, ore
    is only visible on arrival. What it learns is persisted when a database is
    configured (see [State](#state)); otherwise it re-charts after a restart.
@@ -291,6 +329,19 @@ the bot loads what it has learned at startup and writes changes in the
 background: charted systems, stations and belts, deposits, the ore mix mined at
 each belt (per set of extraction filters), market prices, and its measured
 mining speed. Every mining run is also recorded in `mining_runs`.
+
+Every `statsEveryMs` (1h) each player logs a `stats:` line and writes a row
+to `player_stats`: credits, credits gained in the period (and per hour),
+idle time (waits with nothing to do), errors, and the time spent per activity
+(e.g. `missions`, `trading`, `fallback mining`, `bootstrap`), to judge
+changes by credits per hour:
+
+```sql
+SELECT player, date_trunc('day', sampled_at) AS day,
+       sum(credits_delta) * 3600000 / sum(period_ms) AS credits_per_hour,
+       sum(idle_ms)::float / sum(period_ms) AS idle_share, sum(errors) AS errors
+FROM player_stats GROUP BY 1, 2 ORDER BY 2 DESC, 1;
+```
 
 - World knowledge is shared by all players, live: one in-process `World`
   (and one connection pool) serves every player, so a system one charts or

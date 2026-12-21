@@ -117,7 +117,8 @@ export async function marketAsks(
 	);
 }
 
-async function remoteAsks(
+/** A charted station's asks (cached for a while). */
+export async function remoteAsks(
 	account: Account,
 	baseId: string,
 ): Promise<Map<string, number>> {

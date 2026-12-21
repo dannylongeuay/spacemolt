@@ -24,11 +24,21 @@ export const config = {
 	 */
 	sellBidsMaxAgeMs: 3 * 60 * 60 * 1000,
 	sellJumpCost: 100,
+	/**
+	 * Miners value ore at the best bid seen at stations in range; ore nobody
+	 * there bids for (when their markets were read lately) is worth this
+	 * share of its last price.
+	 */
+	unbidValueShare: 0.2,
 
 	/** Re-visit a known belt after this long even if it looked depleted. */
 	staleAfterMs: 2 * 60 * 60 * 1000,
 	/** When there is nowhere worth mining, wait this long before re-checking. */
 	idleWaitMs: 5 * 60 * 1000,
+	/** Log and record each player's earnings and time use this often. */
+	statsEveryMs: 60 * 60 * 1000,
+	/** Wait this long when the server has no current system for the ship yet (just after login). */
+	noSystemWaitMs: 15_000,
 	/** Pause after an unexpected error before the next iteration. */
 	errorBackoffMs: 30 * 1000,
 
@@ -110,6 +120,41 @@ export const config = {
 	 */
 	fallbackWorkMs: 30 * 60 * 1000,
 	/**
+	 * Mining as fallback work spends at most this share of the player's
+	 * credits on mining kit, and never takes it below the bootstrap goal (so a
+	 * player short of money spends nothing).
+	 */
+	fallbackSpendShare: 0.05,
+	/**
+	 * Trading (src/trader.ts): a player with nothing else to do buys where an
+	 * item's ask is low and sells into a richer bid at another station in
+	 * range (or hauls its stored goods to a bid), among the `tradeStations`
+	 * nearest stations, using markets read within `tradeMarketMaxAgeMs`. A
+	 * run must clear `tradeMinProfit` after `tradeJumpCost` per jump, and a
+	 * load costs at most `tradeBudgetShare` of its credits.
+	 */
+	tradeStations: 12,
+	tradeMarketMaxAgeMs: 20 * 60 * 1000,
+	tradeJumpCost: 100,
+	tradeMinProfit: 500,
+	tradeBudgetShare: 0.25,
+	/**
+	 * Mission runner: delivery goods not sold where the job is offered are
+	 * bought at the cheapest station in range seen selling them within this
+	 * long (a pickup stop on the way).
+	 */
+	sourceMarketMaxAgeMs: 2 * 60 * 60 * 1000,
+	/**
+	 * Mission runner: extra range by wealth, [credits at least, extra jumps],
+	 * richest first.
+	 */
+	wealthRange: [
+		[100_000, 4],
+		[25_000, 2],
+	] as [number, number][],
+	/** Miner: look for stored ore to haul to a bid this often. */
+	haulCheckMs: 30 * 60 * 1000,
+	/**
 	 * Don't dump goods worth at least `bidFloorValue` (catalog base value)
 	 * into bids paying under this share of it: list them instead.
 	 */
@@ -183,4 +228,13 @@ export const config = {
 	combatUpgradeMinGain: 0.1,
 	/** ...and commission a hull that adds at least this share. */
 	combatHullMinGain: 0.5,
+	/**
+	 * Hunter fit rating: shields count this many times their points (they
+	 * recharge for free, hull costs repairs), and a weapon's damage counts
+	 * `combatReachWeight` more per point of reach above 1 (it hits sooner).
+	 */
+	combatShieldWeight: 1.5,
+	combatReachWeight: 0.25,
+	/** Hunter: charted stations in range (nearest first) it checks for upgrades not sold where it docks. */
+	armoryShops: 6,
 };

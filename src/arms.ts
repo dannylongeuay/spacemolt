@@ -10,12 +10,14 @@ import {
 	type ShipClassStats,
 } from "./hull.ts";
 import { errMsg, log, logChanged } from "./log.ts";
+import type { PoiInfo } from "./memory.ts";
 import type { Catalog } from "./trade.ts";
 import {
 	type FittedModule,
 	fitsWith,
 	fitted,
 	marketAsks,
+	remoteAsks,
 	stats,
 } from "./upgrade.ts";
 
@@ -28,6 +30,7 @@ interface ArmsStats extends ModuleCost {
 	armor_bonus?: number;
 	hidden?: boolean;
 	fixed?: boolean;
+	reach?: number;
 }
 
 const armsStats = (catalog: Catalog, id: string) =>
@@ -44,12 +47,32 @@ export const firepower = (account: Account, catalog: Catalog): number =>
 	fitted(account).reduce((n, m) => n + dpsOf(armsStats(catalog, m.type_id)), 0);
 
 /**
- * Hit points a defense module adds. Armor is counted like hull: it soaks
- * damage either way, and the catalog gives no better conversion.
+ * How much a weapon is worth in a fight: its damage per tick, more for
+ * longer reach (`combatReachWeight` per point above 1): it starts hitting
+ * sooner, instead of spending ticks closing in.
+ */
+export const ratingOf = (m: ArmsStats | undefined): number =>
+	dpsOf(m) * (1 + config.combatReachWeight * Math.max(0, (m?.reach ?? 1) - 1));
+
+/**
+ * Hit points that count for a fight: shields weigh `combatShieldWeight`
+ * times hull, since they recharge for free between fights while hull costs
+ * repairs.
+ */
+export const effectiveHp = (hull: number, shield: number): number =>
+	hull + shield * config.combatShieldWeight;
+
+/**
+ * Hit points a defense module adds (see `effectiveHp`). Armor is counted
+ * like hull: it soaks damage either way, and the catalog gives no better
+ * conversion.
  */
 export const toughOf = (m: ArmsStats | undefined): number =>
 	m?.slot === "defense"
-		? (m.shield_bonus ?? 0) + (m.hull_bonus ?? 0) + (m.armor_bonus ?? 0)
+		? effectiveHp(
+				(m.hull_bonus ?? 0) + (m.armor_bonus ?? 0),
+				m.shield_bonus ?? 0,
+			)
 		: 0;
 
 /**
@@ -89,10 +112,51 @@ export class Armory {
 	/** "class:module" pairs the fit check refused: not on this hull class. */
 	private readonly noFit = new Set<string>();
 
+	/** A station elsewhere selling an upgrade worth flying to (see `upgrade`). */
+	shop?: { poi: PoiInfo; n: number; upgrade: Upgrade };
+	/** Stations shopped at for an upgrade that then wasn't bought there: not again. */
+	private readonly shopped = new Set<string>();
+
 	constructor(
 		private readonly account: Account,
 		private readonly catalog: Catalog,
+		/** Charted stations it may shop at, with jumps from here. */
+		private readonly shops: () => { poi: PoiInfo; n: number }[] = () => [],
 	) {}
+
+	/**
+	 * The best upgrade sold at another station it can afford with `budget`,
+	 * by strength gained per credit (counting `tradeJumpCost` per jump).
+	 */
+	private async remoteShop(
+		options: Omit<Upgrade, "price">[],
+		budget: number,
+	): Promise<{ poi: PoiInfo; n: number; upgrade: Upgrade } | undefined> {
+		let best:
+			| { poi: PoiInfo; n: number; upgrade: Upgrade; score: number }
+			| undefined;
+		const here = this.account.location?.docked_at;
+		for (const { poi, n } of this.shops().slice(0, config.armoryShops)) {
+			if (!poi.baseId || poi.baseId === here) continue;
+			const asks = await remoteAsks(this.account, poi.baseId);
+			for (const o of options) {
+				const price = asks.get(o.install.id);
+				if (price === undefined || price > budget) continue;
+				if (this.shopped.has(`${poi.baseId}:${o.install.id}`)) continue;
+				const score = o.gain / (price + n * config.tradeJumpCost);
+				if (!best || score > best.score)
+					best = { poi, n, upgrade: { ...o, price }, score };
+			}
+		}
+		if (!best) return undefined;
+		const { score: _, ...shop } = best;
+		return shop;
+	}
+
+	/** Arrived at `shop`: don't fly there for the same module again. */
+	shoppedAt(shop: { poi: PoiInfo; upgrade: Upgrade }): void {
+		this.shopped.add(`${shop.poi.baseId}:${shop.upgrade.install.id}`);
+	}
 
 	private stats(id: string): ArmsStats | undefined {
 		return armsStats(this.catalog, id);
@@ -102,10 +166,10 @@ export class Armory {
 	private current(): { dps: number; hp: number } {
 		const s = this.account.ship;
 		const dps = fitted(this.account).reduce(
-			(n, m) => n + dpsOf(this.stats(m.type_id)),
+			(n, m) => n + ratingOf(this.stats(m.type_id)),
 			0,
 		);
-		return { dps, hp: s ? s.max_hull + s.max_shield : 0 };
+		return { dps, hp: s ? effectiveHp(s.max_hull, s.max_shield) : 0 };
 	}
 
 	/** Every upgrade over the current fit, unpriced. */
@@ -125,7 +189,7 @@ export class Armory {
 			[...list].sort(
 				(a, b) => f(this.stats(a.type_id)) - f(this.stats(b.type_id)),
 			)[0];
-		const weakWeapon = weakest(weapons, dpsOf);
+		const weakWeapon = weakest(weapons, ratingOf);
 		const weakDefense = weakest(defense, toughOf);
 		const freeWeapon = (ship.weapon_slots ?? 0) - weapons.length;
 		const freeDefense = (ship.defense_slots ?? 0) - defense.length;
@@ -133,7 +197,7 @@ export class Armory {
 		const out: Omit<Upgrade, "price">[] = [];
 		const consider = (item: ArmsStats, replace?: FittedModule) => {
 			const old = replace ? this.stats(replace.type_id) : undefined;
-			const dps = cur.dps + dpsOf(item) - dpsOf(old);
+			const dps = cur.dps + ratingOf(item) - ratingOf(old);
 			const hp = cur.hp + toughOf(item) - toughOf(old);
 			const gain = strength(dps, hp) / base - 1;
 			if (gain >= config.combatUpgradeMinGain)
@@ -198,6 +262,17 @@ export class Armory {
 				}
 				this.noFit.add(`${this.account.ship?.class_id}:${c.install.id}`);
 			}
+			if (!choice && !priced.some((p) => credits - p.price >= reserve)) {
+				// Nothing affordable worth having here: maybe at another station.
+				const shop = await this.remoteShop(options, credits - reserve);
+				if (shop) {
+					this.shop = shop;
+					log.info(
+						`next combat upgrade is sold at ${shop.poi.name} (${shop.n} jump(s)): ${describe(shop.upgrade)}`,
+					);
+					return replaced;
+				}
+			}
 			if (!choice) {
 				const next = priced[0];
 				logChanged(
@@ -231,7 +306,7 @@ export class Armory {
 }
 
 const describe = (u: Upgrade) =>
-	`${u.install.id}${u.replace ? ` (replacing ${u.replace.type_id})` : ""}: ${u.dps.toFixed(1)} dmg/tick, ${u.hp} hp (+${Math.round(u.gain * 100)}% strength), ${u.price}cr`;
+	`${u.install.id}${u.replace ? ` (replacing ${u.replace.type_id})` : ""}: ${u.dps.toFixed(1)} rating, ${Math.round(u.hp)} hp (+${Math.round(u.gain * 100)}% strength), ${u.price}cr`;
 
 /**
  * The hunter's hull plan: bare hulls that carry its weapons and defense
@@ -268,7 +343,7 @@ export class CombatHulls implements HullPlan {
 
 	rank(cls: ShipClassStats): number {
 		return (
-			((cls.base_hull ?? 0) + (cls.base_shield ?? 0)) *
+			effectiveHp(cls.base_hull ?? 0, cls.base_shield ?? 0) *
 			Math.max(1, cls.weapon_slots ?? 0)
 		);
 	}
@@ -276,18 +351,17 @@ export class CombatHulls implements HullPlan {
 	/** Strength of a class with our modules, and what filling its spare weapon slots would cost. */
 	private potential(cls: ShipClassStats, mods: FittedModule[]) {
 		const st = mods.map((m) => this.stats(m.type_id));
-		const dps = st.reduce((n, m) => n + dpsOf(m), 0);
+		const dps = st.reduce((n, m) => n + ratingOf(m), 0);
 		const hp =
-			(cls.base_hull ?? 0) +
-			(cls.base_shield ?? 0) +
+			effectiveHp(cls.base_hull ?? 0, cls.base_shield ?? 0) +
 			st.reduce((n, m) => n + toughOf(m), 0);
 		const best = st
 			.filter((m) => dpsOf(m) > 0)
-			.sort((a, b) => dpsOf(b) - dpsOf(a))[0];
+			.sort((a, b) => ratingOf(b) - ratingOf(a))[0];
 		const weapons = st.filter((m) => dpsOf(m) > 0).length;
 		const spare = Math.max(0, (cls.weapon_slots ?? 0) - weapons);
 		return {
-			strength: strength(dps + spare * dpsOf(best), hp),
+			strength: strength(dps + spare * ratingOf(best), hp),
 			extraCost: best ? spare * estPrice(best) : 0,
 		};
 	}

@@ -11,7 +11,7 @@ import {
 	skipKey,
 	Tally,
 } from "./desk.ts";
-import { errMsg, log, sleep } from "./log.ts";
+import { errMsg, log } from "./log.ts";
 import type { Memory, PoiInfo } from "./memory.ts";
 import {
 	chartCurrentSystem,
@@ -23,6 +23,7 @@ import {
 import type { Pilot } from "./pilot.ts";
 import type { Profile } from "./players.ts";
 import { Reach } from "./reach.ts";
+import { idle } from "./stats.ts";
 import { type Catalog, recordMarketPrices, sellCargo } from "./trade.ts";
 
 /** Mission kinds the runner does not take: combat, smuggling, salvage, pooled. */
@@ -123,11 +124,15 @@ export class MissionBot {
 	private dryBoards = 0;
 	/** How far afield it looks, and how picky it is (see `Reach`). */
 	readonly reach = new Reach("doable missions");
+	/** Jumps from here it works within (its range, widened by reach). */
+	get workRange(): number {
+		return this.range;
+	}
 	/**
 	 * Other work for when there are no missions to run (index.ts: mining).
 	 * Returns whether it took it up.
 	 */
-	fallback?: () => boolean;
+	fallback?: () => Promise<boolean>;
 	/** When it last turned to fallback work. */
 	private lastFallback = 0;
 
@@ -242,7 +247,19 @@ export class MissionBot {
 	 * as its reach grows while it finds nothing to do.
 	 */
 	private get range(): number {
-		return this.profile.maxJumps + this.reach.jumps;
+		return this.profile.maxJumps + this.reach.jumps + this.wealthJumps;
+	}
+
+	/**
+	 * Extra jumps a wealthy player ranges (fuel is no object): see
+	 * `wealthRange`. Not while bootstrapping.
+	 */
+	private get wealthJumps(): number {
+		if (this.mode === "starter") return 0;
+		const credits = this.account.credits ?? 0;
+		for (const [above, jumps] of config.wealthRange)
+			if (credits >= above) return jumps;
+		return 0;
 	}
 
 	/** Least pay worth taking: halved at reach 1, anything from reach 2. */
@@ -386,6 +403,8 @@ export class MissionBot {
 			return `needs ${units} cargo space`;
 		const goods = await this.goodsCost(offer);
 		if (typeof goods === "string") return goods;
+		// A pickup stop elsewhere first: allow for the detour.
+		farthest += goods.detour;
 		if (this.smuggler) {
 			// Contraband it would carry: provided, or bought for the order.
 			const goods: Record<string, number> = { ...offer.provided_items };
@@ -715,7 +734,11 @@ export class MissionBot {
 					}
 				// Only give up where it was accepted: another station on the way
 				// may simply not sell these goods.
-				if (!ok && this.desk.acceptedAt.get(m.mission_id) === this.dockedBase) {
+				if (
+					!ok &&
+					this.desk.acceptedAt.get(m.mission_id) === this.dockedBase &&
+					!this.sourceFor(o.item_id, need, this.dockedBase)
+				) {
 					this.skip.add(skipKey(m));
 					await this.desk.abandon(m, `can't source ${need} ${o.item_id} here`);
 					break;
@@ -804,7 +827,7 @@ export class MissionBot {
 			if (offer.provided_items)
 				for (const [item, q] of Object.entries(offer.provided_items))
 					this.pendingCargo += q * this.pilot.sizeOf(item);
-			if (typeof cost === "number") this.pendingCost += cost;
+			if (typeof cost !== "string") this.pendingCost += cost.cost;
 			if (fallback) fallbackRoom--;
 			if (offer.provided_items) {
 				this.couriers.add(missionId);
@@ -848,20 +871,24 @@ export class MissionBot {
 	}
 
 	/**
-	 * What a delivery's goods cost here, or why it can't be stocked: goods it
+	 * What a delivery's goods cost, or why it can't be stocked: goods it
 	 * needs that it neither provides nor finds spare aboard must be for sale
-	 * at this station for less than the reward, leaving the reserve after the
-	 * goods of jobs already taken. (Unsourceable deliveries were otherwise
-	 * accepted and dropped again at once.)
+	 * here, or at another station in range (`sourceFor`: a pickup stop on
+	 * the way, `detour` jumps from here), for less than the reward, leaving
+	 * the reserve after the goods of jobs already taken. (Unsourceable
+	 * deliveries were otherwise accepted and dropped again at once.)
 	 */
-	private async goodsCost(offer: Offer): Promise<number | string> {
-		if (offer.provided_items || !this.dockedBase) return 0;
+	private async goodsCost(
+		offer: Offer,
+	): Promise<{ cost: number; detour: number } | string> {
+		if (offer.provided_items || !this.dockedBase) return { cost: 0, detour: 0 };
 		const need = new Map<string, number>();
 		for (const o of offer.objectives ?? []) {
 			if (!o.item_id || !o.target_base_id) continue;
 			need.set(o.item_id, (need.get(o.item_id) ?? 0) + (o.quantity ?? 0));
 		}
 		let cost = 0;
+		let detour = 0;
 		for (const [item, qty] of need) {
 			const n = qty - this.spareInCargo(item);
 			if (n <= 0) continue;
@@ -870,16 +897,53 @@ export class MissionBot {
 					.estimate_purchase({ item_id: item, quantity: n })
 					.catch(() => undefined)
 			)?.structuredContent;
-			if (!est || est.unfilled > 0) return "goods not sold here";
-			cost += est.total_cost;
+			if (est && est.unfilled === 0) {
+				cost += est.total_cost;
+				continue;
+			}
+			const src = this.sourceFor(item, n, this.dockedBase);
+			if (!src) return "goods not sold in range";
+			cost += src.ask * n;
+			detour = Math.max(detour, src.n);
 		}
-		if (cost >= offer.rewards.credits) return "goods cost more than it pays";
+		if (cost + detour * config.tradeJumpCost >= offer.rewards.credits)
+			return "goods cost more than it pays";
 		if (
 			(this.account.credits ?? 0) - this.pendingCost - cost <
 			config.creditReserve
 		)
 			return "can't afford its goods";
-		return cost;
+		return { cost, detour };
+	}
+
+	/**
+	 * The cheapest known station in range (by ask plus `tradeJumpCost` per
+	 * jump from here) selling `qty` of an item at its best ask, from markets
+	 * read within `sourceMarketMaxAgeMs`; never `except` or lawless space.
+	 */
+	private sourceFor(
+		itemId: string,
+		qty: number,
+		except?: string,
+	): { poi: PoiInfo; ask: number; n: number } | undefined {
+		const dist = this.memory.distances(this.here ?? this.home, this.range);
+		let best:
+			| { poi: PoiInfo; ask: number; n: number; score: number }
+			| undefined;
+		for (const poi of this.memory.pois()) {
+			if (!poi.baseId || poi.baseId === except) continue;
+			if (!this.memory.canDock(poi.baseId)) continue;
+			const n = dist.get(poi.systemId);
+			if (n === undefined) continue;
+			if (this.memory.empire(poi.systemId) === "") continue;
+			const q = this.memory
+				.market(poi.baseId, config.sourceMarketMaxAgeMs)
+				?.get(itemId);
+			if (!q || q.ask <= 0 || q.askQty < qty) continue;
+			const score = q.ask * qty + n * config.tradeJumpCost;
+			if (!best || score < best.score) best = { poi, ask: q.ask, n, score };
+		}
+		return best;
 	}
 
 	/** Goods an offer or mission has to deliver to a station, by item. */
@@ -955,6 +1019,23 @@ export class MissionBot {
 					this.stalled.set(key, done);
 				}
 				if (this.stalled.get(key) === done) continue;
+				// A delivery whose goods aren't aboard: pick them up first.
+				const short =
+					o.item_id && o.target_base
+						? o.required - o.current - this.pilot.inCargo(o.item_id)
+						: 0;
+				if (short > 0 && o.item_id) {
+					const src = this.sourceFor(o.item_id, short, this.dockedBase);
+					if (src) {
+						const n = await this.jumps(src.poi.systemId);
+						const pickup = {
+							systemId: src.poi.systemId,
+							baseId: src.poi.baseId,
+						};
+						if (n !== null && (!best || n < best.n)) best = { dest: pickup, n };
+						continue;
+					}
+				}
 				const n = (await this.jumps(dest.systemId)) ?? Number.POSITIVE_INFINITY;
 				// Already docked at a delivery's station: nothing more to fly to.
 				if (dest.baseId && dest.baseId === this.dockedBase) continue;
@@ -1029,7 +1110,7 @@ export class MissionBot {
 
 		if (!(await this.pilot.dockNearest())) {
 			log.warn("no known station to dock at; waiting");
-			await sleep(config.idleWaitMs, this.signal);
+			await idle(config.idleWaitMs, this.signal);
 			return true;
 		}
 		await this.pilot.repairAndRefuel();
@@ -1101,7 +1182,7 @@ export class MissionBot {
 		if (
 			dry &&
 			Date.now() - this.lastFallback >= config.dryBoardRefreshMs &&
-			this.takeFallback()
+			(await this.takeFallback())
 		)
 			return true;
 		const next = await this.staleBoard();
@@ -1118,15 +1199,15 @@ export class MissionBot {
 			return true;
 		}
 		this.reach.idle();
-		if (this.takeFallback()) return true;
+		if (await this.takeFallback()) return true;
 		log.info("no doable missions in range; waiting");
-		await sleep(config.idleWaitMs, this.signal);
+		await idle(config.idleWaitMs, this.signal);
 		return true;
 	}
 
 	/** Turn to fallback work, if there is any. */
-	private takeFallback(): boolean {
-		if (!this.fallback?.()) return false;
+	private async takeFallback(): Promise<boolean> {
+		if (!(await this.fallback?.())) return false;
 		this.lastFallback = Date.now();
 		return true;
 	}

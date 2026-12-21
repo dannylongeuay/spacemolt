@@ -5,6 +5,9 @@ const ts = () => new Date().toISOString().slice(11, 19);
 /** The player whose bot is running, so each log line says whose it is. */
 const context = new AsyncLocalStorage<string>();
 
+/** The player whose bot is running here, if any. */
+export const currentPlayer = (): string | undefined => context.getStore();
+
 /** Run `fn` with log lines tagged by `player`. */
 export const withPlayer = <T>(player: string, fn: () => T): T =>
 	context.run(player, fn);

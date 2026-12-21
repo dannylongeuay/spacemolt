@@ -1,7 +1,7 @@
 import type { Account, SpacemoltClient } from "@spacemolt/lib";
 import { config } from "./config.ts";
 import { errMsg, log } from "./log.ts";
-import type { Memory } from "./memory.ts";
+import type { Memory, Quote } from "./memory.ts";
 
 export type Catalog = Awaited<ReturnType<SpacemoltClient["catalog"]>>;
 
@@ -181,36 +181,62 @@ function itemName(catalog: Catalog, itemId: string): string {
 	return catalog.item(itemId)?.name ?? itemId;
 }
 
+/** A market listing as the bots keep it (see `Quote`). */
+export function toQuote(i: {
+	item_id: string;
+	best_buy: number;
+	best_buy_qty?: number;
+	buy_quantity: number;
+	best_sell: number;
+	best_sell_qty?: number;
+	sell_quantity: number;
+}): Quote {
+	// Quantity at the best price when the server says, else the total.
+	const bidQty = i.best_buy > 0 ? i.best_buy_qty || i.buy_quantity : 0;
+	const askQty = i.best_sell > 0 ? i.best_sell_qty || i.sell_quantity : 0;
+	return {
+		itemId: i.item_id,
+		ask: askQty > 0 ? i.best_sell : 0,
+		askQty,
+		bid: bidQty > 0 ? i.best_buy : 0,
+		bidQty,
+	};
+}
+
 /**
- * Record a price for every item on the docked station's market, so ore is
- * valued at current prices even before the bot has sold any: the best bid
- * (what it really sells for), else the lowest ask.
+ * Read a station's market (the docked one, or a charted `baseId`) into
+ * memory. Returns it, or undefined if it couldn't be read.
+ */
+export async function readMarket(
+	account: Account,
+	memory: Memory,
+	baseId?: string,
+): Promise<Quote[] | undefined> {
+	const id = baseId ?? account.location?.docked_at;
+	if (!id) return undefined;
+	const items = (
+		await account.commands.spacemolt_market
+			.view_market(baseId ? { base_id: baseId } : {})
+			.catch(() => undefined)
+	)?.structuredContent?.items;
+	if (!items) return undefined;
+	const quotes = items.map(toQuote);
+	memory.recordMarket(id, quotes);
+	return quotes;
+}
+
+/**
+ * Record the docked station's market, and a price for every item on it, so
+ * ore is valued at current prices even before the bot has sold any: the best
+ * bid (what it really sells for), else the lowest ask.
  */
 export async function recordMarketPrices(
 	account: Account,
 	memory: Memory,
 ): Promise<void> {
 	if (!account.location?.docked_at) return;
-	const items =
-		(
-			await account.commands.spacemolt_market
-				.view_market({})
-				.catch(() => undefined)
-		)?.structuredContent?.items ?? [];
-	memory.recordBids(
-		account.location.docked_at,
-		items
-			.filter((i) => i.best_buy > 0 && i.buy_quantity > 0)
-			.map((i) => ({
-				itemId: i.item_id,
-				price: i.best_buy,
-				quantity: i.buy_quantity,
-			})),
-	);
-	for (const i of items) {
-		if (i.best_buy > 0 && i.buy_quantity > 0)
-			memory.recordPrice(i.item_id, i.best_buy);
-		else if (i.best_sell > 0 && i.sell_quantity > 0)
-			memory.recordPrice(i.item_id, i.best_sell);
+	for (const q of (await readMarket(account, memory)) ?? []) {
+		if (q.bid > 0) memory.recordPrice(q.itemId, q.bid);
+		else if (q.ask > 0) memory.recordPrice(q.itemId, q.ask);
 	}
 }

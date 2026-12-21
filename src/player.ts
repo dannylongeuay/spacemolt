@@ -2,10 +2,13 @@ import { type Account, SpacemoltError } from "@spacemolt/lib";
 import { config } from "./config.ts";
 import { errMsg, log, sleep } from "./log.ts";
 import { bootstrapGoal, type Profile } from "./players.ts";
+import { logSample, noteError, type StatsSample, statsFor } from "./stats.ts";
 
 /** Anything that plays one decision at a time. */
 export interface Stepper {
 	step(): Promise<void>;
+	/** What the next step is spent on, for stats (default: the phase). */
+	label?(): string;
 }
 
 type Phase = "bootstrap" | "role";
@@ -27,6 +30,8 @@ export class Player {
 		/** The player's calling (the same bot for miners). */
 		private readonly role: Stepper,
 		private readonly signal: AbortSignal,
+		/** Stores an hourly stats sample (see src/stats.ts). */
+		private readonly record: (s: StatsSample) => void = () => {},
 	) {
 		// On (re)start, the same threshold as going back to bootstrapping:
 		// a restart alone must not send a player back to mining.
@@ -86,10 +91,18 @@ export class Player {
 		log.info(
 			`started: ${this.profile.role}, credits ${this.credits}${this.phase === "bootstrap" ? `, bootstrapping until ${this.goal}cr` : ""}`,
 		);
+		const name = this.account.player?.username ?? "unknown";
+		const stats = statsFor(name, this.credits);
+		let sampledAt = Date.now();
 		while (!this.signal.aborted) {
+			const started = Date.now();
+			this.updatePhase();
+			const bot = this.phase === "bootstrap" ? this.bootstrap : this.role;
+			const label =
+				bot.label?.() ??
+				(this.phase === "bootstrap" ? "bootstrap" : this.profile.role);
 			try {
-				this.updatePhase();
-				await (this.phase === "bootstrap" ? this.bootstrap : this.role).step();
+				await bot.step();
 			} catch (err) {
 				// E.g. after a restart mid-travel: wait for arrival instead of
 				// retrying every errorBackoffMs.
@@ -104,6 +117,19 @@ export class Player {
 					await this.inBattle();
 					continue;
 				}
+				// Just after login (or a restart) the server may not have placed
+				// the ship yet: wait and re-read rather than log an error.
+				if (
+					(err instanceof SpacemoltError && err.code === "no_current_system") ||
+					(err instanceof Error && /no_current_system/i.test(err.message))
+				) {
+					log.info(
+						`no current system yet${code}; waiting ${config.noSystemWaitMs / 1000}s`,
+					);
+					await sleep(config.noSystemWaitMs, this.signal);
+					await this.account.refresh().catch(() => {});
+					continue;
+				}
 				if (transit) {
 					const secs = Number(transit[1]) + 5;
 					log.info(`ship is in transit${code}; waiting ${secs}s for arrival`);
@@ -111,10 +137,19 @@ export class Player {
 					continue;
 				}
 				log.error(`${errMsg(err)}${code}`);
+				noteError();
 				await sleep(config.errorBackoffMs, this.signal);
 				// The cached state may be stale (e.g. a tow moved the ship
 				// without a push): re-read it so the next step isn't the same mistake.
 				await this.account.refresh().catch(() => {});
+			} finally {
+				stats.addTime(label, Date.now() - started);
+				if (Date.now() - sampledAt >= config.statsEveryMs) {
+					sampledAt = Date.now();
+					const sample = stats.sample(this.credits);
+					logSample(sample);
+					this.record(sample);
+				}
 			}
 		}
 		log.info("stopped");

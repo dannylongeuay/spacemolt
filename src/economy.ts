@@ -1,4 +1,5 @@
 import type { Account } from "@spacemolt/lib";
+import { config } from "./config.ts";
 import { filterKey, type Memory, type PoiInfo } from "./memory.ts";
 import type { Perf } from "./perf.ts";
 import type { Catalog } from "./trade.ts";
@@ -41,13 +42,26 @@ export class Economy {
 		private readonly hopsToSell: (poi: PoiInfo) => number,
 		/** Extra credits per unit on top of the market (open mining contracts). */
 		private readonly bonus: (itemId: string) => number = () => 0,
+		/**
+		 * Best bid for an item at stations where the bot sells: 0 when markets
+		 * there were read lately and none bids for it, undefined when none were
+		 * read (see `price`). Omit to value at the last price seen.
+		 */
+		private readonly bestBid?: (itemId: string) => number | undefined,
 	) {}
 
-	/** Credits per unit: latest lowest ask seen, else catalog value. */
+	/**
+	 * Credits per unit: the best bid where the bot sells, when it knows of
+	 * one; else the last price seen (or catalog value), cut to
+	 * `unbidValueShare` when markets in range were read and none bids for
+	 * it, so ore nobody buys doesn't look worth mining.
+	 */
 	price(itemId: string): number {
-		return (
-			this.memory.price(itemId) ?? this.catalog.item(itemId)?.base_value ?? 1
-		);
+		const bid = this.bestBid?.(itemId);
+		if (bid) return bid;
+		const last =
+			this.memory.price(itemId) ?? this.catalog.item(itemId)?.base_value ?? 1;
+		return bid === 0 ? last * config.unbidValueShare : last;
 	}
 
 	/** The current ship's fit. */

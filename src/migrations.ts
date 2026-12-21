@@ -96,6 +96,26 @@ export const migrations: { version: number; name: string; sql: string }[] = [
 			);
 		`,
 	},
+	{
+		version: 3,
+		name: "player stats",
+		sql: `
+			-- Each player's earnings and time use, sampled about hourly (see
+			-- src/stats.ts): to judge changes by credits per hour, not by logs.
+			CREATE TABLE player_stats (
+				player        text NOT NULL,
+				sampled_at    timestamptz NOT NULL,
+				period_ms     bigint NOT NULL,
+				credits       bigint NOT NULL,
+				credits_delta bigint NOT NULL,
+				idle_ms       bigint NOT NULL,
+				errors        integer NOT NULL,
+				-- ms per activity, e.g. {"missions": 1800000, "fallback mining": 900000}
+				activity      jsonb NOT NULL DEFAULT '{}',
+				PRIMARY KEY (player, sampled_at)
+			);
+		`,
+	},
 ];
 
 /** Arbitrary constant for the migration advisory lock. */

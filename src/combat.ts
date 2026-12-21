@@ -20,6 +20,7 @@ import { chartCurrentSystem, dockAt, goToPoi, goToSystem } from "./nav.ts";
 import type { Pilot } from "./pilot.ts";
 import { bootstrapGoal, type Profile } from "./players.ts";
 import { Reach } from "./reach.ts";
+import { idle } from "./stats.ts";
 import { type Catalog, recordMarketPrices, sellCargo } from "./trade.ts";
 
 type Nearby = NonNullable<
@@ -102,7 +103,7 @@ export class CombatBot {
 		this.desk = pilot.desk;
 		this.signal = pilot.signal;
 		this.home = pilot.home;
-		this.armory = new Armory(this.account, this.catalog);
+		this.armory = new Armory(this.account, this.catalog, () => this.shops());
 		this.shipyard = new Shipyard(
 			this.account,
 			this.catalog,
@@ -345,12 +346,23 @@ export class CombatBot {
 				log.error("shipyard:", errMsg(err));
 			});
 		}
-		const replaced = await this.armory
-			.upgrade(this.upgradeReserve)
-			.catch((err) => {
+		const upgrade = () =>
+			this.armory.upgrade(this.upgradeReserve).catch((err) => {
 				log.error("armory:", errMsg(err));
 				return false;
 			});
+		let replaced = await upgrade();
+		// The upgrade worth having is sold elsewhere in range: go buy it.
+		const shop = this.armory.shop;
+		this.armory.shop = undefined;
+		if (shop && !this.signal.aborted) {
+			log.info(`flying to ${shop.poi.name} to buy ${shop.upgrade.install.id}`);
+			this.armory.shoppedAt(shop);
+			await goToPoi(this.account, this.memory, shop.poi.id);
+			await dockAt(this.account, this.memory, shop.poi);
+			replaced = (await upgrade()) || replaced;
+			this.armory.shop = undefined;
+		}
 		if (replaced)
 			await sellCargo(
 				this.account,
@@ -358,6 +370,23 @@ export class CombatBot {
 				this.catalog,
 				new Set(["repair_kit"]),
 			).catch((err) => log.info(`selling replaced modules: ${errMsg(err)}`));
+	}
+
+	/**
+	 * Charted stations within `maxJumps` it may dock at, outside lawless
+	 * space, nearest first: where the armory looks for upgrades not sold here.
+	 */
+	private shops(): { poi: PoiInfo; n: number }[] {
+		const here = this.account.location?.system_id ?? this.pilot.home;
+		const dist = this.memory.distances(here, this.profile.maxJumps);
+		const out: { poi: PoiInfo; n: number }[] = [];
+		for (const poi of this.memory.pois()) {
+			if (!poi.baseId || !this.memory.canDock(poi.baseId)) continue;
+			const n = dist.get(poi.systemId);
+			if (n === undefined || this.memory.empire(poi.systemId) === "") continue;
+			out.push({ poi, n });
+		}
+		return out.sort((a, b) => a.n - b.n);
 	}
 
 	/** Abandon bounties on leviathans (taken before it skipped them). */
@@ -857,7 +886,7 @@ export class CombatBot {
 		if (this.dockedBase || this.needsDock(active)) {
 			if (!(await this.dock(active))) {
 				log.warn("no known station to dock at; waiting");
-				await sleep(config.idleWaitMs, this.signal);
+				await idle(config.idleWaitMs, this.signal);
 				return;
 			}
 			await this.docked();
@@ -867,7 +896,7 @@ export class CombatBot {
 				log.warn(
 					`hull ${Math.round(this.hullFraction() * 100)}% and can't repair (credits ${this.account.credits}); waiting`,
 				);
-				await sleep(config.idleWaitMs, this.signal);
+				await idle(config.idleWaitMs, this.signal);
 				return;
 			}
 		}
@@ -888,7 +917,7 @@ export class CombatBot {
 		if (!ground) {
 			this.reach.idle();
 			log.info("every hunting ground in range checked lately; waiting");
-			await sleep(config.idleWaitMs, this.signal);
+			await idle(config.idleWaitMs, this.signal);
 			return;
 		}
 		if (!ground.poi) {

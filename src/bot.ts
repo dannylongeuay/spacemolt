@@ -43,6 +43,11 @@ export class MinerBot {
 	 * it to save towards its goal (see index.ts).
 	 */
 	reserve: () => number = () => config.creditReserve;
+	/**
+	 * Whether to tour other stations' boards for mining contracts (off while
+	 * a mission runner mines as fallback work: it should mine, not tour).
+	 */
+	tourBoards: () => boolean = () => true;
 	/** Mining contracts taken from mission boards. */
 	private readonly contracts: MiningContracts;
 	/**
@@ -383,6 +388,44 @@ export class MinerBot {
 		);
 	}
 
+	/**
+	 * Dock where the cargo sells best: the station in range seen bidding the
+	 * most for it, less `sellJumpCost` per jump; with no bids known, the
+	 * nearest station.
+	 */
+	private async dockToSell(): Promise<void> {
+		if (this.account.location?.docked_at) return;
+		const cargo = (this.account.cargo ?? []).filter(
+			(c) => c.quantity > 0 && !this.keep.has(c.item_id),
+		);
+		let best: { poi: PoiInfo; revenue: number; score: number } | undefined;
+		if (cargo.length)
+			for (const poi of this.stationsInRange()) {
+				if (!poi.baseId) continue;
+				let revenue = 0;
+				for (const c of cargo) {
+					const b = this.memory.bid(
+						poi.baseId,
+						c.item_id,
+						config.sellBidsMaxAgeMs,
+					);
+					if (b) revenue += Math.min(c.quantity, b.quantity) * b.price;
+				}
+				const score = revenue - this.hops(poi.systemId) * config.sellJumpCost;
+				if (revenue > 0 && score > 0 && (!best || score > best.score))
+					best = { poi, revenue, score };
+			}
+		if (!best) {
+			await dockAtNearestStation(this.account, this.memory, this.home);
+			return;
+		}
+		log.info(
+			`selling at ${best.poi.name}: bids there for ~${Math.round(best.revenue)}cr of the cargo`,
+		);
+		await goToPoi(this.account, this.memory, best.poi.id);
+		await dockAt(this.account, this.memory, best.poi);
+	}
+
 	/** One decision: sell, re-fit, mine, explore or wait. */
 	async step(): Promise<void> {
 		const loc = this.account.location;
@@ -398,7 +441,7 @@ export class MinerBot {
 			needsService ||
 			(loc?.docked_at && this.sellableCargo > 0)
 		) {
-			await dockAtNearestStation(this.account, this.memory, this.home);
+			await this.dockToSell();
 			await this.serviceAtStation();
 			if (this.cargoFull) {
 				log.warn("cargo still full after selling; waiting");
@@ -424,7 +467,9 @@ export class MinerBot {
 
 		// Free contract slots: read the boards at other stations in range now
 		// and then (contracts pay far more than ore).
-		const board = this.contracts.boardToCheck(this.stationsInRange());
+		const board = this.tourBoards()
+			? this.contracts.boardToCheck(this.stationsInRange())
+			: undefined;
 		if (board) {
 			log.info(`checking the mission board at ${board.name} for contracts`);
 			await goToPoi(this.account, this.memory, board.id);
@@ -449,7 +494,7 @@ export class MinerBot {
 				}
 				// Partially filled hold and nothing left here: sell what we have.
 				if (this.sellableCargo > 0 && this.chooseTarget().kind !== "mine") {
-					await dockAtNearestStation(this.account, this.memory, this.home);
+					await this.dockToSell();
 					await this.serviceAtStation();
 				}
 				return;

@@ -28,8 +28,11 @@ export class Player {
 		private readonly role: Stepper,
 		private readonly signal: AbortSignal,
 	) {
+		// On (re)start, the same threshold as going back to bootstrapping:
+		// a restart alone must not send a player back to mining.
 		this.phase =
-			this.bootstrap === this.role || this.credits >= this.goal
+			this.bootstrap === this.role ||
+			this.credits >= this.goal * config.rebootstrapBelow
 				? "role"
 				: "bootstrap";
 	}
@@ -61,6 +64,24 @@ export class Player {
 		}
 	}
 
+	/** Deal with a battle the current step ran into. */
+	private async inBattle(): Promise<void> {
+		try {
+			if (this.profile.role === "hunter" && this.role !== this.bootstrap) {
+				log.info("in a battle: fighting it out");
+				// The hunter's step finishes a battle in progress first.
+				await this.role.step();
+				return;
+			}
+			log.warn("caught in a battle: fleeing");
+			await this.account.commands.spacemolt_battle.stance({ id: "flee" });
+		} catch (err) {
+			log.info(`battle: ${err instanceof Error ? err.message : err}`);
+		}
+		await sleep(config.errorBackoffMs, this.signal);
+		await this.account.refresh().catch(() => {});
+	}
+
 	async run(): Promise<void> {
 		log.info(
 			`started: ${this.profile.role}, credits ${this.credits}${this.phase === "bootstrap" ? `, bootstrapping until ${this.goal}cr` : ""}`,
@@ -77,6 +98,12 @@ export class Player {
 						? /mid-travel[^~]*~(\d+)\s*s/i.exec(err.message)
 						: null;
 				const code = err instanceof SpacemoltError ? ` [${err.code}]` : "";
+				// Caught in a battle (e.g. restarted mid-fight, or attacked):
+				// a hunter fights it out, anyone else flees.
+				if (err instanceof Error && /in_battle/i.test(err.message)) {
+					await this.inBattle();
+					continue;
+				}
 				if (transit) {
 					const secs = Number(transit[1]) + 5;
 					log.info(`ship is in transit${code}; waiting ${secs}s for arrival`);

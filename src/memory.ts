@@ -64,6 +64,11 @@ export class Memory {
 	private readonly noDock = new Set<string>();
 	/** POIs found missing from where they were charted, until when. */
 	private readonly gone = new Map<string, number>();
+	/** Best bid per item at each station, as last seen there (this run). */
+	private readonly bids = new Map<
+		string,
+		Map<string, { price: number; quantity: number; at: number }>
+	>();
 	private store?: Persistence;
 	/** Pending background writes, chained so they apply in order. */
 	private writes: Promise<void> = Promise.resolve();
@@ -214,6 +219,25 @@ export class Memory {
 
 	price(itemId: string): number | undefined {
 		return this.data.prices[itemId]?.price;
+	}
+
+	/** Replace what a station was seen bidding (items with a buy order). */
+	recordBids(
+		baseId: string,
+		bids: { itemId: string; price: number; quantity: number }[],
+	): void {
+		const at = Date.now();
+		this.bids.set(baseId, new Map(bids.map((b) => [b.itemId, { ...b, at }])));
+	}
+
+	/** A station's bid for an item, if seen within `maxAgeMs`. */
+	bid(
+		baseId: string,
+		itemId: string,
+		maxAgeMs: number,
+	): { price: number; quantity: number } | undefined {
+		const b = this.bids.get(baseId)?.get(itemId);
+		return b && Date.now() - b.at <= maxAgeMs ? b : undefined;
 	}
 
 	/** Stations in a system (POIs with a base). */

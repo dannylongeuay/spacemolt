@@ -46,7 +46,12 @@ round-trip) and exploration jobs that only ask it to visit systems or dock
 at stations within range; it flies those before going back to mining. It reinvests in mining until halfway there
 (`bootstrapSaveFrom`), then stops buying upgrades and hulls and saves the
 rest. Then it turns to its role. If its credits later fall
-below `rebootstrapBelow` (40%) of that, it bootstraps again.
+below `rebootstrapBelow` (40%) of that, it bootstraps again; a restart uses
+the same 40% line, so restarting alone never sends it back to mining.
+
+Any player whose action is refused because it is in a battle (restarted
+mid-fight, or attacked) deals with the battle first: the hunter fights it
+out, everyone else flees.
 
 To add one: add its profile, then register it with a code from
 https://spacemolt.com/dashboard:
@@ -98,7 +103,8 @@ booster and repair kits, then:
 
 1. **Docked**: repairs, sells loot (keeping repair kits), hands in finished
    jobs and takes combat jobs: creature hunts and pirate bounties up to
-   `maxPirateTier`. It fits a Shield Booster I in a free defense slot and keeps
+   `maxPirateTier`, never bounties on leviathans (it doesn't attack them;
+   one held from before is abandoned). It fits a Shield Booster I in a free defense slot and keeps
    `combatRepairKits` aboard when it can afford them. It sets its home station
    as its respawn point.
 2. **Hunting ground**: the nearest asteroid belt in range not checked in
@@ -181,7 +187,8 @@ the tour is dry: it charts unknown systems out to its widened range first,
 re-reads boards only every `dryBoardRefreshMs` (45 min) instead of circling
 the same empty ones, and in between mines (and works mining contracts) for
 `fallbackWorkMs` (30 min) at a time instead of waiting. Mining as fallback
-work spends nothing on mining kit.
+work spends nothing on mining kit and skips the miner's tours of other
+boards for mining contracts: it just mines.
 
 ## Reach
 
@@ -228,7 +235,10 @@ For a `miner` profile:
    in the store (`player_board_reads`), so a restart doesn't send it round
    every board again. Each board read is logged with how many
    mining contracts it had and why any were skipped.
-3. **Dock** at the nearest station: repair, refuel, then **sell**. It sells
+3. **Dock** where the cargo sells: the station in range seen bidding the most
+   for it (bids seen at each dock in the last `sellBidsMaxAgeMs`, 3h), less
+   `sellJumpCost` (100cr) per jump; with no bids known, the nearest station.
+   There it repairs, refuels, then **sells**. It sells
    into buy orders at whatever they pay; the rest is listed as one sell order
    per item (undercutting the lowest ask), and anything more while that order
    is unsold goes to station storage, so the market isn't flooded. The first

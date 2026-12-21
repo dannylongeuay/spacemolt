@@ -162,6 +162,9 @@ for (const account of accounts) {
 			);
 			return true;
 		};
+	// Fallback mining just mines: no touring boards for mining contracts.
+	if (role instanceof MissionBot)
+		miner.tourBoards = () => Date.now() >= fallbackUntil;
 	const work =
 		role instanceof MissionBot
 			? {

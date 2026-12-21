@@ -271,8 +271,12 @@ export class CombatBot {
 			return `needs ${offer.required_modules.join(", ")}`;
 		if (offer.rewards.credits < config.missionMinCredits)
 			return `pays ${offer.rewards.credits}cr`;
+		// It never attacks leviathans (too big): a bounty on one would only
+		// hold a slot.
+		if (/leviathan/i.test(`${offer.title} ${offer.type}`)) return "leviathan";
 		for (const o of objs) {
 			if (o.target_player) return "targets a player";
+			if (/leviathan/i.test(o.description ?? "")) return "leviathan";
 			if (PIRATE_OBJECTIVE.test(o.type) && tierOf(o.pirate_tier) > this.maxTier)
 				return `tier-${tierOf(o.pirate_tier)} pirates`;
 		}
@@ -413,8 +417,22 @@ export class CombatBot {
 		);
 		let active = await this.missions();
 		if (await this.turnIn(active)) active = await this.missions();
+		if (await this.dropLeviathans(active)) active = await this.missions();
 		await this.fillSlots(active);
 		await this.fitOut();
+	}
+
+	/** Abandon bounties on leviathans (taken before it skipped them). */
+	private async dropLeviathans(active: Active[]): Promise<boolean> {
+		let dropped = false;
+		for (const m of active) {
+			if (!/leviathan/i.test(m.title)) continue;
+			log.info(`abandoning "${m.title}": it never attacks leviathans`);
+			this.skip.add(m.mission_id);
+			await this.s.abandon_mission({ id: m.mission_id }).catch(() => {});
+			dropped = true;
+		}
+		return dropped;
 	}
 
 	/** Should it head for a station before hunting on? */

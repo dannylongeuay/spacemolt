@@ -17,6 +17,14 @@ export const config = {
 	 */
 	undercutBy: 1,
 
+	/**
+	 * Miners sell where stations were seen bidding for the cargo (bids seen
+	 * within `sellBidsMaxAgeMs`), counting each jump there as costing
+	 * `sellJumpCost` credits; with no bids known they dock at the nearest.
+	 */
+	sellBidsMaxAgeMs: 3 * 60 * 60 * 1000,
+	sellJumpCost: 100,
+
 	/** Re-visit a known belt after this long even if it looked depleted. */
 	staleAfterMs: 2 * 60 * 60 * 1000,
 	/** When there is nowhere worth mining, wait this long before re-checking. */

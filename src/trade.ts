@@ -201,6 +201,16 @@ export async function recordMarketPrices(
 				.view_market({})
 				.catch(() => undefined)
 		)?.structuredContent?.items ?? [];
+	memory.recordBids(
+		account.location.docked_at,
+		items
+			.filter((i) => i.best_buy > 0 && i.buy_quantity > 0)
+			.map((i) => ({
+				itemId: i.item_id,
+				price: i.best_buy,
+				quantity: i.buy_quantity,
+			})),
+	);
 	for (const i of items) {
 		if (i.best_buy > 0 && i.buy_quantity > 0)
 			memory.recordPrice(i.item_id, i.best_buy);

@@ -12,6 +12,8 @@ export interface StatsSample {
 	errors: number;
 	/** Time per activity ("miner", "missions", "fallback mining", ...), idle included. */
 	activity: Record<string, number>;
+	/** Credits gained (or lost) during each activity's steps. */
+	activityCredits: Record<string, number>;
 }
 
 /**
@@ -24,11 +26,17 @@ export class Stats {
 	private idleMs = 0;
 	private errors = 0;
 	private readonly activity = new Map<string, number>();
+	private readonly activityCredits = new Map<string, number>();
 
 	constructor(private credits: number) {}
 
-	addTime(label: string, ms: number): void {
+	/** A step of `label` took `ms` and changed credits by `credits`. */
+	addTime(label: string, ms: number, credits = 0): void {
 		this.activity.set(label, (this.activity.get(label) ?? 0) + ms);
+		this.activityCredits.set(
+			label,
+			(this.activityCredits.get(label) ?? 0) + credits,
+		);
 	}
 
 	addIdle(ms: number): void {
@@ -50,12 +58,14 @@ export class Stats {
 			idleMs: this.idleMs,
 			errors: this.errors,
 			activity: Object.fromEntries(this.activity),
+			activityCredits: Object.fromEntries(this.activityCredits),
 		};
 		this.since = now;
 		this.credits = credits;
 		this.idleMs = 0;
 		this.errors = 0;
 		this.activity.clear();
+		this.activityCredits.clear();
 		return s;
 	}
 }
@@ -98,7 +108,10 @@ export function describeSample(s: StatsSample): string {
 	const rate = hours > 0 ? Math.round(s.creditsDelta / hours) : 0;
 	const time = Object.entries(s.activity)
 		.sort((a, b) => b[1] - a[1])
-		.map(([what, ms]) => `${what} ${pct(ms, s.periodMs)}`)
+		.map(([what, ms]) => {
+			const cr = s.activityCredits[what] ?? 0;
+			return `${what} ${pct(ms, s.periodMs)} (${cr >= 0 ? "+" : ""}${cr}cr)`;
+		})
 		.join(", ");
 	return `stats: ${s.credits}cr (${s.creditsDelta >= 0 ? "+" : ""}${s.creditsDelta} in ${Math.round(s.periodMs / 60_000)} min, ${rate}cr/h), idle ${pct(s.idleMs, s.periodMs)}${time ? `; ${time}` : ""}; ${s.errors} error(s)`;
 }

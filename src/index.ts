@@ -8,6 +8,7 @@ import { MissionBot } from "./missions.ts";
 import { Pilot } from "./pilot.ts";
 import { Player } from "./player.ts";
 import { bootstrapGoal, players } from "./players.ts";
+import { Ledger } from "./ledger.ts";
 import { Store } from "./store.ts";
 import { Trader } from "./trader.ts";
 import type { Catalog } from "./trade.ts";
@@ -89,10 +90,12 @@ const { world, store } = await openWorld();
 async function openPlayer(player: string) {
 	const memory = new Memory(world);
 	let miningSpeed: Map<number, number> | undefined;
+	let lastActionId: number | undefined;
 	if (store) {
 		const own = store.forPlayer(player);
 		try {
 			miningSpeed = await own.loadMiningSpeed();
+			lastActionId = await own.loadLastActionId();
 			memory.loadBoardReads(await own.loadBoardReads());
 			memory.attach(own);
 			log.info(`loaded ${miningSpeed.size} mining speeds`);
@@ -100,7 +103,7 @@ async function openPlayer(player: string) {
 			log.warn(`player state unavailable, kept in memory: ${errMsg(err)}`);
 		}
 	}
-	return { memory, miningSpeed };
+	return { memory, miningSpeed, lastActionId };
 }
 
 const seats: Seat[] = [];
@@ -135,7 +138,7 @@ for (const account of accounts) {
 	const player = account.player?.username ?? account.id ?? "unknown";
 	const profile = players[player];
 	if (!profile) continue;
-	const { memory, miningSpeed } = await withPlayer(player, () =>
+	const { memory, miningSpeed, lastActionId } = await withPlayer(player, () =>
 		openPlayer(player),
 	);
 	// What all of this account's bots share: memory, mission slots, ...
@@ -260,8 +263,23 @@ for (const account of accounts) {
 						if (!(await starter.tryStep())) await miner.step();
 					},
 				};
-	const p = new Player(account, profile, bootstrap, work, abort.signal, (s) =>
-		memory.enqueue((st) => st.saveStats(s)),
+	// Without a store there is nowhere to keep the action log.
+	const ledger =
+		lastActionId === undefined
+			? undefined
+			: new Ledger(
+					account,
+					(entries) => memory.enqueue((st) => st.saveActions(entries)),
+					lastActionId,
+				);
+	const p = new Player(
+		account,
+		profile,
+		bootstrap,
+		work,
+		abort.signal,
+		(s) => memory.enqueue((st) => st.saveStats(s)),
+		ledger,
 	);
 	seats.push({
 		run: () => withPlayer(player, () => p.run()),

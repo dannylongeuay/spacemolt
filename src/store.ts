@@ -1,4 +1,5 @@
 import { SQL } from "bun";
+import type { ActionEntry } from "./ledger.ts";
 import { log } from "./log.ts";
 import type { Deposit, PoiInfo, Quote, SystemInfo } from "./memory.ts";
 import { migrate } from "./migrations.ts";
@@ -50,6 +51,7 @@ export interface PlayerPersistence {
 	saveRun(run: MiningRun): Promise<void>;
 	saveBoardRead(key: string, at: number): Promise<void>;
 	saveStats(s: StatsSample): Promise<void>;
+	saveActions(entries: ActionEntry[]): Promise<void>;
 }
 
 const ts = (ms: number) => new Date(ms);
@@ -237,6 +239,23 @@ export class PlayerStore implements PlayerPersistence {
 	}
 
 	/** When this player last read each mission board, by key (see Memory). */
+	/** Highest action log id stored for this player (0: none). */
+	async loadLastActionId(): Promise<number> {
+		const [r] = await this.sql`
+			SELECT coalesce(max(id), 0) AS id FROM player_actions WHERE player = ${this.player}`;
+		return Number(r?.id ?? 0);
+	}
+
+	async saveActions(entries: ActionEntry[]): Promise<void> {
+		for (const e of entries)
+			await this.sql`
+				INSERT INTO player_actions
+					(player, id, created_at, category, event_type, summary, data)
+				VALUES (${this.player}, ${e.id}, ${e.createdAt}, ${e.category},
+					${e.eventType}, ${e.summary}, ${e.data ? this.sql.json(e.data) : null})
+				ON CONFLICT (player, id) DO NOTHING`;
+	}
+
 	async loadBoardReads(): Promise<Map<string, number>> {
 		const rows = await this.sql`
 			SELECT key, read_at FROM player_board_reads WHERE player = ${this.player}`;
@@ -266,9 +285,11 @@ export class PlayerStore implements PlayerPersistence {
 	async saveStats(s: StatsSample): Promise<void> {
 		await this.sql`
 			INSERT INTO player_stats
-				(player, sampled_at, period_ms, credits, credits_delta, idle_ms, errors, activity)
+				(player, sampled_at, period_ms, credits, credits_delta, idle_ms, errors,
+				 activity, activity_credits)
 			VALUES (${this.player}, ${ts(s.sampledAt)}, ${s.periodMs}, ${s.credits},
-				${s.creditsDelta}, ${s.idleMs}, ${s.errors}, ${this.sql.json(s.activity)})
+				${s.creditsDelta}, ${s.idleMs}, ${s.errors}, ${this.sql.json(s.activity)},
+				${this.sql.json(s.activityCredits)})
 			ON CONFLICT (player, sampled_at) DO NOTHING`;
 	}
 

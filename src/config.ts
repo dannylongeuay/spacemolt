@@ -37,6 +37,14 @@ export const config = {
 	idleWaitMs: 5 * 60 * 1000,
 	/** Log and record each player's earnings and time use this often. */
 	statsEveryMs: 60 * 60 * 1000,
+	/**
+	 * Mirror each player's action log into `player_actions` this often; the
+	 * first sync backfills the newest `ledgerBackfillPages` pages of 100, later
+	 * ones fetch at most `ledgerMaxPages` new pages.
+	 */
+	ledgerEveryMs: 15 * 60 * 1000,
+	ledgerBackfillPages: 10,
+	ledgerMaxPages: 10,
 	/** Wait this long when the server has no current system for the ship yet (just after login). */
 	noSystemWaitMs: 15_000,
 	/** Pause after an unexpected error before the next iteration. */

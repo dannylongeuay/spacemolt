@@ -130,6 +130,28 @@ export const migrations: { version: number; name: string; sql: string }[] = [
 			);
 		`,
 	},
+	{
+		version: 5,
+		name: "player actions, credits per activity",
+		sql: `
+			-- Each player's action log from the server (get_action_log): every
+			-- trade, repair, fee, fine, tax and fight, to audit where credits went.
+			CREATE TABLE player_actions (
+				player     text NOT NULL,
+				id         bigint NOT NULL,
+				created_at timestamptz NOT NULL,
+				category   text NOT NULL,
+				event_type text NOT NULL,
+				summary    text NOT NULL,
+				data       jsonb,
+				PRIMARY KEY (player, id)
+			);
+			CREATE INDEX player_actions_by_time ON player_actions (player, created_at);
+			-- Credits gained or lost per activity, alongside the time per activity.
+			ALTER TABLE player_stats
+				ADD COLUMN activity_credits jsonb NOT NULL DEFAULT '{}';
+		`,
+	},
 ];
 
 /** Arbitrary constant for the migration advisory lock. */

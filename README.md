@@ -341,15 +341,29 @@ last market read (best ask and bid per item), and its measured mining speed. Eve
 
 Every `statsEveryMs` (1h) each player logs a `stats:` line and writes a row
 to `player_stats`: credits, credits gained in the period (and per hour),
-idle time (waits with nothing to do), errors, and the time spent per activity
-(e.g. `missions`, `trading`, `fallback mining`, `bootstrap`), to judge
-changes by credits per hour:
+idle time (waits with nothing to do), errors, and the time spent and credits
+gained or lost per activity (`activity`, `activity_credits`; e.g.
+`missions`, `trading`, `fallback mining`, `bootstrap`), to judge changes by
+credits per hour:
 
 ```sql
 SELECT player, date_trunc('day', sampled_at) AS day,
        sum(credits_delta) * 3600000 / sum(period_ms) AS credits_per_hour,
        sum(idle_ms)::float / sum(period_ms) AS idle_share, sum(errors) AS errors
 FROM player_stats GROUP BY 1, 2 ORDER BY 2 DESC, 1;
+```
+
+Every `ledgerEveryMs` (15 min) each player's action log from the server
+(`get_action_log`: trades, repairs, fees, fines, taxes, fights, missions) is
+mirrored into `player_actions`; the first sync backfills the newest 1000
+entries. It records what the server did to the player, not only what the bots
+decided, so unexplained credit changes can be traced. Taxes, fines, fees and
+losses also get a log line each.
+
+```sql
+SELECT created_at, event_type, summary, data FROM player_actions
+WHERE player = 'Cutt' AND created_at > now() - interval '1 day'
+ORDER BY id;
 ```
 
 - World knowledge is shared by all players, live: one in-process `World`

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { Account } from "@spacemolt/lib";
 import { Armory } from "./arms.ts";
 import { type Active, MissionDesk, Tally } from "./desk.ts";
+import { Ledger } from "./ledger.ts";
 import { sleep } from "./log.ts";
 import { Memory, World } from "./memory.ts";
 import type { Catalog } from "./trade.ts";
@@ -266,5 +267,48 @@ describe("Armory", () => {
 		await new Armory(account, catalog).upgrade(200);
 		// 350 - 100 leaves the reserve; Laser II at 400 never could.
 		expect(bought).toEqual(["shield_1"]);
+	});
+});
+
+describe("Ledger", () => {
+	const entry = (id: number, event_type = "trading.sell") => ({
+		id,
+		created_at: "2026-12-21T16:00:00Z",
+		category: "trading",
+		event_type,
+		summary: `entry ${id}`,
+	});
+
+	test("backfills newest-first pages once, then fetches only new entries", async () => {
+		const asked: unknown[] = [];
+		let log = [3, 2, 1].map((id) => entry(id));
+		const account = {
+			commands: {
+				spacemolt_social: {
+					get_action_log: async (p: { since_id?: number; page?: number }) => {
+						asked.push(p);
+						const entries =
+							p.since_id !== undefined
+								? log.filter((e) => e.id > (p.since_id ?? 0)).reverse()
+								: p.page === 1
+									? log
+									: [];
+						return { structuredContent: { entries, has_more: false } };
+					},
+				},
+			},
+		} as unknown as Account;
+		const saved: number[] = [];
+		const ledger = new Ledger(
+			account,
+			(es) => saved.push(...es.map((e) => e.id)),
+			0,
+		);
+		expect((await ledger.sync()).map((e) => e.id)).toEqual([1, 2, 3]);
+		log = [entry(5, "tax.income"), entry(4), ...log];
+		expect((await ledger.sync()).map((e) => e.id)).toEqual([4, 5]);
+		expect(await ledger.sync()).toHaveLength(0);
+		expect(saved).toEqual([1, 2, 3, 4, 5]);
+		expect(asked[1]).toMatchObject({ since_id: 3 });
 	});
 });

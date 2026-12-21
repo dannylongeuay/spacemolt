@@ -32,6 +32,8 @@ export class Player {
 		private readonly signal: AbortSignal,
 		/** Stores an hourly stats sample (see src/stats.ts). */
 		private readonly record: (s: StatsSample) => void = () => {},
+		/** Mirrors the server's action log into the store (see src/ledger.ts). */
+		private readonly ledger?: { sync(): Promise<unknown> },
 	) {
 		// On (re)start, the same threshold as going back to bootstrapping:
 		// a restart alone must not send a player back to mining.
@@ -94,8 +96,14 @@ export class Player {
 		const name = this.account.player?.username ?? "unknown";
 		const stats = statsFor(name, this.credits);
 		let sampledAt = Date.now();
+		let ledgerAt = 0;
 		while (!this.signal.aborted) {
+			if (this.ledger && Date.now() - ledgerAt >= config.ledgerEveryMs) {
+				ledgerAt = Date.now();
+				await this.ledger.sync();
+			}
 			const started = Date.now();
+			const creditsBefore = this.credits;
 			this.updatePhase();
 			const bot = this.phase === "bootstrap" ? this.bootstrap : this.role;
 			const label =
@@ -143,7 +151,11 @@ export class Player {
 				// without a push): re-read it so the next step isn't the same mistake.
 				await this.account.refresh().catch(() => {});
 			} finally {
-				stats.addTime(label, Date.now() - started);
+				stats.addTime(
+					label,
+					Date.now() - started,
+					this.credits - creditsBefore,
+				);
 				if (Date.now() - sampledAt >= config.statsEveryMs) {
 					sampledAt = Date.now();
 					const sample = stats.sample(this.credits);

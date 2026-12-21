@@ -9,6 +9,7 @@ import { Player } from "./player.ts";
 import { players } from "./players.ts";
 import { Store } from "./store.ts";
 import type { Catalog } from "./trade.ts";
+import { miningPower } from "./upgrade.ts";
 
 const clerkApiKey = process.env.SPACEMOLT_CLERK_API_KEY;
 if (!clerkApiKey) {
@@ -136,15 +137,37 @@ for (const account of accounts) {
 			: profile.role === "hunter"
 				? new CombatBot(account, profile, memory, catalog, abort.signal)
 				: new MissionBot(account, profile, memory, catalog, abort.signal);
+	/** Until when a mission runner mines as fallback work. */
+	let fallbackUntil = 0;
 	if (role !== miner) {
 		// Bootstrapping: reinvest in mining at first, then save towards the
-		// goal once halfway there, so the player actually reaches it.
+		// goal once halfway there, so the player actually reaches it. Mining
+		// as fallback work spends nothing on mining kit.
 		const goal = profile.bootstrapCredits ?? config.bootstrapCredits;
 		miner.reserve = () =>
-			(account.credits ?? 0) >= goal * config.bootstrapSaveFrom
-				? goal
-				: config.creditReserve;
+			Date.now() < fallbackUntil
+				? Number.POSITIVE_INFINITY
+				: (account.credits ?? 0) >= goal * config.bootstrapSaveFrom
+					? goal
+					: config.creditReserve;
 	}
+	// A mission runner with no missions to run mines (and works mining
+	// contracts) for a while instead of waiting.
+	if (role instanceof MissionBot)
+		role.fallback = () => {
+			if (miningPower(account, catalog) === 0) return false;
+			fallbackUntil = Date.now() + config.fallbackWorkMs;
+			log.info(
+				`no missions to run; mining for ${config.fallbackWorkMs / 60_000} min meanwhile`,
+			);
+			return true;
+		};
+	const work =
+		role instanceof MissionBot
+			? {
+					step: () => (Date.now() < fallbackUntil ? miner.step() : role.step()),
+				}
+			: role;
 	// Bootstrapping also takes the starter jobs (market practice, visits)
 	// whenever it docks, and mines the rest of the time.
 	const starter = new MissionBot(
@@ -163,7 +186,7 @@ for (const account of accounts) {
 						if (!(await starter.tryStep())) await miner.step();
 					},
 				};
-	const p = new Player(account, profile, bootstrap, role, abort.signal);
+	const p = new Player(account, profile, bootstrap, work, abort.signal);
 	seats.push({ run: () => withPlayer(player, () => p.run()), close });
 }
 

@@ -4,6 +4,7 @@ import { log, sleep } from "./log.ts";
 import type { Memory, PoiInfo } from "./memory.ts";
 import { chartCurrentSystem, dockAt, goToPoi, goToSystem } from "./nav.ts";
 import type { Profile } from "./players.ts";
+import { Reach } from "./reach.ts";
 import { type Catalog, recordMarketPrices, sellCargo } from "./trade.ts";
 import { fitted } from "./upgrade.ts";
 
@@ -89,6 +90,8 @@ export class CombatBot {
 	/** Species that outran it, until when they are left alone. */
 	private readonly elusive = new Map<string, number>();
 	private homeSet = false;
+	/** Range beyond the profile's, grown while there is nothing to hunt. */
+	private readonly reach = new Reach("quarry", config.reachMaxLevelOther);
 
 	constructor(
 		private readonly account: Account,
@@ -473,7 +476,7 @@ export class CombatBot {
 			const id = queue.shift() as string;
 			const d = dist.get(id) as number;
 			const sys = this.memory.system(id);
-			if (!sys || d >= this.profile.maxJumps) continue;
+			if (!sys || d >= this.profile.maxJumps + this.reach.jumps) continue;
 			for (const next of sys.connections) {
 				if (dist.has(next)) continue;
 				dist.set(next, d + 1);
@@ -634,8 +637,39 @@ export class CombatBot {
 		return undefined;
 	}
 
+	/**
+	 * Wait (out of battle) for shields to recharge to `combatShieldMin` of
+	 * full, for at most `combatShieldWaitMs`: starting a fight half-shielded
+	 * puts the damage straight on the hull.
+	 */
+	private async waitForShields(): Promise<void> {
+		const low = () => {
+			const s = this.account.ship;
+			return (
+				!!s?.max_shield && s.shield < s.max_shield * config.combatShieldMin
+			);
+		};
+		if (!low()) return;
+		const s = this.account.ship;
+		log.info(`waiting for shields to recharge (${s?.shield}/${s?.max_shield})`);
+		const until = Date.now() + config.combatShieldWaitMs;
+		while (low() && Date.now() < until && !this.signal.aborted) {
+			await sleep(10_000, this.signal);
+			await this.account.refresh().catch(() => {});
+			// Something attacked meanwhile: that fight comes first.
+			if (await this.battleStatus()) return;
+		}
+		const now = this.account.ship;
+		log.info(
+			`shields ${now?.shield}/${now?.max_shield}${low() ? " (gave up waiting)" : ""}`,
+		);
+	}
+
 	/** Look around this POI and attack the best quarry. Returns whether it fought. */
-	private async huntHere(objectives: Objective[]): Promise<boolean> {
+	private async huntHere(
+		objectives: Objective[],
+		recharged = false,
+	): Promise<boolean> {
 		const poiId = this.account.location?.poi_id;
 		const nearby = (await this.s.get_nearby()).structuredContent;
 		if (!nearby) return false;
@@ -658,6 +692,22 @@ export class CombatBot {
 			);
 			return false;
 		}
+		// Recharge first, then look again (the quarry may have moved on),
+		// unless it is a nearly dead creature that might get away.
+		const finishing =
+			quarry.kind === "creature" && this.nearlyDead(quarry.creature);
+		if (!recharged && !finishing) {
+			const s = this.account.ship;
+			if (s?.max_shield && s.shield < s.max_shield * config.combatShieldMin) {
+				await this.waitForShields();
+				if (await this.battleStatus()) {
+					await this.fight();
+					await this.loot();
+					return true;
+				}
+				return this.huntHere(objectives, true);
+			}
+		}
 		log.info(
 			`attacking ${quarry.kind} ${quarry.name} (hull ${quarry.kind === "pirate" ? `${quarry.pirate.hull}+${quarry.pirate.shield} shield` : quarry.creature.hull}; ours ${this.account.ship?.hull}+${this.account.ship?.shield}, ${this.firepower()} dmg/tick)`,
 		);
@@ -672,6 +722,7 @@ export class CombatBot {
 			return false;
 		}
 		const outcome = await this.fight();
+		this.reach.busy();
 		if (
 			quarry.kind === "creature" &&
 			(outcome === "escaped" ||
@@ -914,6 +965,7 @@ export class CombatBot {
 
 		const ground = this.nextGround(wantPirates);
 		if (!ground) {
+			this.reach.idle();
 			log.info("every hunting ground in range checked lately; waiting");
 			await sleep(config.idleWaitMs, this.signal);
 			return;

@@ -69,13 +69,31 @@ export const config = {
 	boardRefreshMs: 10 * 60 * 1000,
 	/**
 	 * Mission runner: after this many boards in a row with nothing doable
-	 * (and no missions running), the tour is dry: it charts unknown systems
-	 * up to `roamJumps` beyond its range, takes jobs that far, and re-reads
-	 * boards only every `dryBoardRefreshMs`.
+	 * (and no missions it can work running), the tour is dry: its reach is at
+	 * least 1 (below), it charts unknown systems out to its widened range
+	 * first, mines between tours, and re-reads boards only every
+	 * `dryBoardRefreshMs`.
 	 */
 	dryTourBoards: 6,
-	roamJumps: 3,
+	roamJumps: 2,
 	dryBoardRefreshMs: 45 * 60 * 1000,
+	/**
+	 * Reach (src/reach.ts): a player with nothing to do widens its range by
+	 * `roamJumps` every `reachStepMs`, up to `reachMaxLevel` levels for
+	 * mission runners and `reachMaxLevelOther` for miners and hunters, relaxing
+	 * its rules as it goes. Each `reachDecayMs` of steady work narrows it one
+	 * level again.
+	 */
+	reachStepMs: 30 * 60 * 1000,
+	reachDecayMs: 3 * 60 * 60 * 1000,
+	reachMaxLevel: 5,
+	reachMaxLevelOther: 2,
+	/**
+	 * Mission runner with nothing doable after a dry tour: mines (and works
+	 * mining contracts) this long at a time before reading boards again, at
+	 * most once per `dryBoardRefreshMs`.
+	 */
+	fallbackWorkMs: 30 * 60 * 1000,
 	/**
 	 * Don't dump goods worth at least `bidFloorValue` (catalog base value)
 	 * into bids paying under this share of it: list them instead.
@@ -128,6 +146,12 @@ export const config = {
 	 * nearly dead: always a target, never written off as got away.
 	 */
 	nearlyDeadShare: 0.25,
+	/**
+	 * Hunter: before a fight, wait for shields to recharge to this share of
+	 * full (not for a nearly dead creature), for at most `combatShieldWaitMs`.
+	 */
+	combatShieldMin: 0.9,
+	combatShieldWaitMs: 5 * 60 * 1000,
 	/**
 	 * Hunter: attack a pirate crew (every ship of it at the POI joins) only
 	 * if it has at most this many ships...

@@ -15,6 +15,7 @@ import {
 } from "./nav.ts";
 import { Perf } from "./perf.ts";
 import type { Profile } from "./players.ts";
+import { Reach } from "./reach.ts";
 import { type Catalog, recordMarketPrices, sellCargo } from "./trade.ts";
 import { applyUpgrades, miningPower } from "./upgrade.ts";
 
@@ -44,6 +45,11 @@ export class MinerBot {
 	reserve: () => number = () => config.creditReserve;
 	/** Mining contracts taken from mission boards. */
 	private readonly contracts: MiningContracts;
+	/**
+	 * Range beyond the profile's, grown while loads find no buyers or there
+	 * is no ore to mine (see `Reach`).
+	 */
+	private readonly reach = new Reach("ore buyers", config.reachMaxLevelOther);
 
 	constructor(
 		private readonly account: Account,
@@ -120,7 +126,10 @@ export class MinerBot {
 
 	/** Systems within range of home (charted or not), excluding other empires. */
 	private inRange(): Map<string, number> {
-		const range = this.distances(this.home, this.profile.maxJumps);
+		const range = this.distances(
+			this.home,
+			this.profile.maxJumps + this.reach.jumps,
+		);
 		for (const id of range.keys()) {
 			const empire = this.memory.empire(id) ?? this.memory.system(id)?.empire;
 			if (empire !== undefined && empire !== this.profile.empire)
@@ -248,7 +257,18 @@ export class MinerBot {
 			log.error("contracts:", err instanceof Error ? err.message : err);
 			return undefined;
 		});
-		await sellCargo(this.account, this.memory, this.catalog, this.keep);
+		const load = this.sellableCargo;
+		const sold = await sellCargo(
+			this.account,
+			this.memory,
+			this.catalog,
+			this.keep,
+		);
+		// A load nobody bid on (it went to storage) counts as idle.
+		if (load > 0) {
+			if (sold > 0) this.reach.busy();
+			else this.reach.idle();
+		}
 		this.holdFull = false;
 		// Hull first, so module upgrades are judged on the ship actually flown.
 		const pickup = await this.shipyard.service().catch((err) => {
@@ -456,6 +476,7 @@ export class MinerBot {
 				return;
 			}
 			case "idle":
+				this.reach.idle();
 				log.info("no minable ore known; docking and waiting");
 				await dockAtNearestStation(this.account, this.memory, this.home);
 				if (this.sellableCargo > 0) await this.serviceAtStation();

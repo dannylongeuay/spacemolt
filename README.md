@@ -122,6 +122,9 @@ booster and repair kits, then:
    breaks off and leaves that species alone for `elusiveMs`. A creature that
    breaks off wounded and stays is simply attacked again, and one down to
    `nearlyDeadShare` (a quarter) of its hull or one volley is always a target.
+   Before each fight it waits for shields to recharge to `combatShieldMin`
+   (90%) of full, for at most `combatShieldWaitMs` (5 min), then looks again;
+   a nearly dead creature is attacked at once.
 
 ## Smuggler
 
@@ -172,10 +175,33 @@ A POI that isn't where it was charted (mobile stations move between systems)
 is left out for `poiGoneMs` or until a chart shows it again; with no station
 left in the system or at home, it docks at the nearest known one.
 
-After `dryTourBoards` (6) boards in a row with nothing doable, the tour is
-dry: it charts unknown systems up to `roamJumps` (3) beyond its range first,
-takes jobs that far, and re-reads boards only every `dryBoardRefreshMs`
-(45 min) instead of circling the same empty ones.
+After `dryTourBoards` (6) boards in a row with nothing doable (mining
+contracts and market practice left from bootstrapping don't count as work),
+the tour is dry: it charts unknown systems out to its widened range first,
+re-reads boards only every `dryBoardRefreshMs` (45 min) instead of circling
+the same empty ones, and in between mines (and works mining contracts) for
+`fallbackWorkMs` (30 min) at a time instead of waiting. Mining as fallback
+work spends nothing on mining kit.
+
+## Reach
+
+A player that finds nothing to do looks further afield, and gets less picky,
+the longer it lasts (`src/reach.ts`). Every `reachStepMs` (30 min) idle its
+reach rises a level, each adding `roamJumps` (2) to its range; every
+`reachDecayMs` (3h) of steady work brings it down one level again, so it
+settles at the reach where there is work.
+
+- **Mission runners** (up to `reachMaxLevel`, 5: +10 jumps) are idle while
+  boards have nothing doable; a dry tour starts them at level 1. From level 1
+  they take jobs paying half of `missionMinCredits` and the explorer takes
+  ordinary deliveries and visits too; from level 2 any pay and the smuggler
+  stops keeping slots free for smuggling jobs; from level 3 deliveries into
+  lawless systems.
+- **Miners** (up to `reachMaxLevelOther`, 2) are idle while their loads find
+  no bids (they go to storage) or there is no ore to mine: belts, stations
+  and contract boards further out come into range.
+- **The hunter** (up to 2) is idle while every hunting ground in range was
+  checked lately.
 
 ## Mining/trading bot
 

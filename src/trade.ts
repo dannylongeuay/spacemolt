@@ -10,16 +10,18 @@ export type Catalog = Awaited<ReturnType<SpacemoltClient["catalog"]>>;
  * into buy orders at whatever they pay. What bids can't absorb is listed as
  * one sell order per item (never stacked on an order we already have), and
  * anything beyond that is put in station storage so the hold is free.
+ * Returns how many units sold into bids.
  */
 export async function sellCargo(
 	account: Account,
 	memory: Memory,
 	catalog: Catalog,
 	keep: Set<string>,
-): Promise<void> {
-	if (!account.location?.docked_at) return;
+): Promise<number> {
+	if (!account.location?.docked_at) return 0;
 	const market = account.commands.spacemolt_market;
 	await cancelExtraOrders(account, catalog);
+	let soldUnits = 0;
 
 	for (const item of [...(account.cargo ?? [])]) {
 		if (keep.has(item.item_id) || item.quantity <= 0) continue;
@@ -56,6 +58,7 @@ export async function sellCargo(
 			// What it really fetches: the price the ore is valued at.
 			if (listing?.best_buy) memory.recordPrice(item.item_id, listing.best_buy);
 			remaining -= sold;
+			soldUnits += sold;
 		}
 		if (remaining <= 0) continue;
 
@@ -94,6 +97,7 @@ export async function sellCargo(
 			});
 		}
 	}
+	return soldUnits;
 }
 
 /** Stations whose orders each account has already tidied this run. */

@@ -5,6 +5,7 @@ import { log, sleep } from "./log.ts";
 import type { Memory, PoiInfo } from "./memory.ts";
 import { chartCurrentSystem, dockAt, goToPoi, goToSystem } from "./nav.ts";
 import type { Profile } from "./players.ts";
+import { Reach } from "./reach.ts";
 import { type Catalog, recordMarketPrices, sellCargo } from "./trade.ts";
 
 type Commands = Account["commands"]["spacemolt"];
@@ -136,6 +137,15 @@ export class MissionBot {
 	private pendingCost = 0;
 	/** Boards read in a row with nothing doable and no missions running. */
 	private dryBoards = 0;
+	/** How far afield it looks, and how picky it is (see `Reach`). */
+	readonly reach = new Reach("doable missions");
+	/**
+	 * Other work for when there are no missions to run (index.ts: mining).
+	 * Returns whether it took it up.
+	 */
+	fallback?: () => boolean;
+	/** When it last turned to fallback work. */
+	private lastFallback = 0;
 
 	constructor(
 		private readonly account: Account,
@@ -260,13 +270,20 @@ export class MissionBot {
 
 	/**
 	 * Systems this far from here are in range: the profile's range, widened
-	 * by `roamJumps` once a full tour of the boards turned up nothing.
+	 * as its reach grows while it finds nothing to do.
 	 */
 	private get range(): number {
-		return (
-			this.profile.maxJumps +
-			(this.dryBoards >= config.dryTourBoards ? config.roamJumps : 0)
-		);
+		return this.profile.maxJumps + this.reach.jumps;
+	}
+
+	/** Least pay worth taking: halved at reach 1, anything from reach 2. */
+	private get minPay(): number {
+		const level = this.mode === "starter" ? 0 : this.reach.level;
+		return level >= 2
+			? 1
+			: level >= 1
+				? Math.round(config.missionMinCredits / 2)
+				: config.missionMinCredits;
 	}
 
 	private stationOfBase(baseId: string): PoiInfo | undefined {
@@ -337,13 +354,19 @@ export class MissionBot {
 			if (!this.isStarterJob(offer)) return "not a starter job";
 			if (offer.required_modules?.length)
 				return `needs ${offer.required_modules.join(", ")}`;
-			if (offer.rewards.credits < config.missionMinCredits)
+			if (offer.rewards.credits < this.minPay)
 				return `pays ${offer.rewards.credits}cr`;
 			// Market practice needs no destination: it is done at any market.
 			if (this.isMarketJob(offer)) return undefined;
-		} else if (this.mode === "explorer") {
+		} else if (
+			this.mode === "explorer" &&
+			// From reach 1 an explorer takes ordinary deliveries and visits too.
+			(this.reach.level < 1 ||
+				this.isMarketJob(offer) ||
+				/explor/i.test(offer.type))
+		) {
 			if (this.isMarketJob(offer))
-				return offer.rewards.credits < config.missionMinCredits
+				return offer.rewards.credits < this.minPay
 					? `pays ${offer.rewards.credits}cr`
 					: undefined;
 			if (!/explor/i.test(offer.type)) return "not exploration";
@@ -363,7 +386,7 @@ export class MissionBot {
 		}
 		if (offer.required_modules?.length)
 			return `needs ${offer.required_modules.join(", ")}`;
-		if (offer.rewards.credits < config.missionMinCredits)
+		if (offer.rewards.credits < this.minPay)
 			return `pays ${offer.rewards.credits}cr`;
 		const objectives = offer.objectives ?? [];
 		if (!objectives.length) return "no objectives";
@@ -386,7 +409,12 @@ export class MissionBot {
 			const n = await this.jumps(dest.systemId);
 			if (n === null) return `no route to ${dest.systemId}`;
 			if (n > this.range) return `${n} jumps away`;
-			if (dest.systemId !== this.here && !(await this.empireOf(dest.systemId)))
+			// From reach 3 lawless destinations are fair game too.
+			if (
+				dest.systemId !== this.here &&
+				this.reach.level < 3 &&
+				!(await this.empireOf(dest.systemId))
+			)
 				return `${dest.systemId} is lawless`;
 			farthest = Math.max(farthest, n);
 		}
@@ -837,8 +865,10 @@ export class MissionBot {
 			`board: ${offers.length} missions, ${doable.length} doable, ${free} slot(s) free${reasons ? ` (skipped: ${reasons})` : ""}`,
 		);
 		let taken = 0;
-		// Fallback work never fills the slots kept open for smuggling jobs.
-		let fallbackRoom = Math.max(0, free - config.smugglerOpenSlots);
+		// Fallback work never fills the slots kept open for smuggling jobs
+		// (until reach 2: then any job beats an empty slot).
+		const kept = this.reach.level >= 2 ? 0 : config.smugglerOpenSlots;
+		let fallbackRoom = Math.max(0, free - kept);
 		for (const { offer } of doable) {
 			if (taken >= free) break;
 			const fallback = this.smuggler && !this.isSmuggling(offer);
@@ -878,11 +908,20 @@ export class MissionBot {
 		}
 		this.clearReservations();
 		// A board with nothing for it while idle counts toward a dry tour.
-		this.dryBoards = taken || missions.active.length ? 0 : this.dryBoards + 1;
-		if (this.dryBoards === config.dryTourBoards)
+		// Mining contracts and market practice left from bootstrapping are not
+		// work it does: holding them still leaves it idle.
+		const working = missions.active.filter(
+			(m) => !isMining(m.type) && !this.isMarketJob(m),
+		).length;
+		this.dryBoards = taken || working ? 0 : this.dryBoards + 1;
+		if (taken || working) this.reach.busy();
+		else this.reach.idle();
+		if (this.dryBoards === config.dryTourBoards) {
+			this.reach.atLeast(1);
 			log.info(
 				`${this.dryBoards} boards in a row with nothing doable; roaming up to ${this.range} jumps`,
 			);
+		}
 		return taken;
 	}
 
@@ -1171,6 +1210,13 @@ export class MissionBot {
 			await this.goTo({ systemId: unknown });
 			return true;
 		}
+		// Then other work between tours of the boards.
+		if (
+			dry &&
+			Date.now() - this.lastFallback >= config.dryBoardRefreshMs &&
+			this.takeFallback()
+		)
+			return true;
 		const next = await this.staleBoard();
 		if (next) {
 			log.info(`nothing doable here; checking the board at ${next.name}`);
@@ -1184,8 +1230,17 @@ export class MissionBot {
 			await this.goTo({ systemId: uncharted });
 			return true;
 		}
+		this.reach.idle();
+		if (this.takeFallback()) return true;
 		log.info("no doable missions in range; waiting");
 		await sleep(config.idleWaitMs, this.signal);
+		return true;
+	}
+
+	/** Turn to fallback work, if there is any. */
+	private takeFallback(): boolean {
+		if (!this.fallback?.()) return false;
+		this.lastFallback = Date.now();
 		return true;
 	}
 

@@ -12,6 +12,7 @@ export interface WorldSnapshot {
 	prices: { itemId: string; price: number; at: number }[];
 	empires: Record<string, string>;
 	markets: { baseId: string; at: number; quotes: Quote[] }[];
+	fuelPrices: { baseId: string; perUnit: number }[];
 }
 
 /** One finished mining run, for history. */
@@ -43,6 +44,7 @@ export interface WorldPersistence {
 	savePrice(itemId: string, price: number, at: number): Promise<void>;
 	saveEmpire(systemId: string, empire: string): Promise<void>;
 	saveMarket(baseId: string, at: number, quotes: Quote[]): Promise<void>;
+	saveFuelPrice(baseId: string, perUnit: number, at: number): Promise<void>;
 }
 
 /** Writes of one player's own state; see Memory and Perf. */
@@ -87,8 +89,8 @@ export class Store implements WorldPersistence {
 	}
 
 	async loadWorld(): Promise<WorldSnapshot> {
-		const [systems, pois, yields, prices, empires, markets] = await Promise.all(
-			[
+		const [systems, pois, yields, prices, empires, markets, fuel] =
+			await Promise.all([
 				this.sql`SELECT id, empire, connections, pois, charted_at FROM systems`,
 				this
 					.sql`SELECT id, system_id, type, name, base_id, deposits, seen_at FROM pois`,
@@ -96,8 +98,8 @@ export class Store implements WorldPersistence {
 				this.sql`SELECT item_id, price, observed_at FROM prices`,
 				this.sql`SELECT system_id, empire FROM empires`,
 				this.sql`SELECT base_id, read_at, quotes FROM station_markets`,
-			],
-		);
+				this.sql`SELECT base_id, per_unit FROM fuel_prices`,
+			]);
 
 		const byPoi = new Map<string, Record<string, Record<string, number>>>();
 		for (const y of yields) {
@@ -140,6 +142,10 @@ export class Store implements WorldPersistence {
 				baseId: m.base_id as string,
 				at: ms(m.read_at as Date) ?? 0,
 				quotes: m.quotes as Quote[],
+			})),
+			fuelPrices: fuel.map((f: Record<string, unknown>) => ({
+				baseId: f.base_id as string,
+				perUnit: f.per_unit as number,
 			})),
 		};
 	}
@@ -210,6 +216,19 @@ export class Store implements WorldPersistence {
 			ON CONFLICT (base_id) DO UPDATE SET
 				read_at = EXCLUDED.read_at, quotes = EXCLUDED.quotes
 			WHERE station_markets.read_at <= EXCLUDED.read_at`;
+	}
+
+	async saveFuelPrice(
+		baseId: string,
+		perUnit: number,
+		at: number,
+	): Promise<void> {
+		await this.sql`
+			INSERT INTO fuel_prices (base_id, per_unit, paid_at)
+			VALUES (${baseId}, ${perUnit}, ${ts(at)})
+			ON CONFLICT (base_id) DO UPDATE SET
+				per_unit = EXCLUDED.per_unit, paid_at = EXCLUDED.paid_at
+			WHERE fuel_prices.paid_at <= EXCLUDED.paid_at`;
 	}
 
 	async saveEmpire(systemId: string, empire: string): Promise<void> {

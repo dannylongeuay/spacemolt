@@ -109,7 +109,7 @@ export class World {
 	};
 	/** POIs found missing from where they were charted, until when. */
 	private readonly gone = new Map<string, number>();
-	/** Fuel per unit at each station, tax included, from the last refuel there (this run). */
+	/** Fuel per unit at each station, tax included, from the last refuel there (persisted). */
 	private readonly fuelPrices = new Map<string, number>();
 	/** Each station's market (best ask and bid per item), as last read (persisted). */
 	private readonly markets = new Map<
@@ -135,6 +135,8 @@ export class World {
 				at: m.at,
 				items: new Map(m.quotes.map((q) => [q.itemId, q])),
 			});
+		for (const f of world.fuelPrices ?? [])
+			this.fuelPrices.set(f.baseId, f.perUnit);
 	}
 
 	flush(): Promise<void> {
@@ -262,7 +264,13 @@ export class World {
 
 	/** What a unit of fuel cost at a station, tax included (last refuel there). */
 	recordFuelPrice(baseId: string, perUnit: number): void {
-		if (perUnit > 0) this.fuelPrices.set(baseId, perUnit);
+		if (!(perUnit > 0)) return;
+		const prev = this.fuelPrices.get(baseId);
+		this.fuelPrices.set(baseId, perUnit);
+		if (prev === undefined || Math.abs(prev - perUnit) > 0.005) {
+			const at = Date.now();
+			this.enqueue((s) => s.saveFuelPrice(baseId, perUnit, at));
+		}
 	}
 
 	fuelPrice(baseId: string): number | undefined {

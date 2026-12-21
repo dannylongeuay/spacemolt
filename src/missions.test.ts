@@ -244,6 +244,7 @@ describe("trader", () => {
 			pois: [],
 			prices: [],
 			empires: {},
+			fuelPrices: [{ baseId: "base_b", perUnit: 1.9 }],
 			markets: [
 				{
 					baseId: "base_b",
@@ -255,6 +256,7 @@ describe("trader", () => {
 		expect(w.memory.market("base_b", 120_000)?.get("gadget")?.ask).toBe(5);
 		expect(w.memory.market("base_b", 30_000)).toBeUndefined();
 		expect(w.memory.marketReadAt("base_b")).toBe(at);
+		expect(w.memory.fuelPrice("base_b")).toBe(1.9);
 	});
 });
 
@@ -287,6 +289,24 @@ describe("fuel", () => {
 		await w.pilot.refuelHere();
 		expect(w.refuels).toEqual([{}]);
 		expect(w.memory.fuelPrice("base_a")).toBe(3);
+	});
+
+	test("saves a new price, not the same one again", async () => {
+		const w = setup(60);
+		const saved: [string, number][] = [];
+		w.world.attach({
+			saveFuelPrice: async (base: string, perUnit: number) => {
+				saved.push([base, perUnit]);
+			},
+		} as unknown as Parameters<typeof w.world.attach>[0]);
+		w.memory.recordFuelPrice("base_a", 3);
+		await w.pilot.refuelHere();
+		w.memory.recordFuelPrice("base_a", 4);
+		await w.world.flush();
+		expect(saved).toEqual([
+			["base_a", 3],
+			["base_a", 4],
+		]);
 	});
 
 	test("dear here, cheap next door: skips above the reserve", async () => {

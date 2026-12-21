@@ -255,7 +255,9 @@ right after a restart.
 
 Fuel tax differs a lot by station: from half the fuel price to more than
 the fuel itself. Every refuel records what a unit cost at that station, tax
-included (shared by all players, this run). Docked below `refuelBelow` (80%)
+included, shared by all players and kept in the store (`fuel_prices`,
+first filled from the refuels already in `player_actions`). Each refuel
+logs the station and the price per unit. Docked below `refuelBelow` (80%)
 of the tank, a player fills up, unless fuel here costs over
 `fuelPriceMargin` (25%) more than at another station within `maxJumps`:
 then it doesn't refuel above `fuelReserve` (half a tank) and tops up only to

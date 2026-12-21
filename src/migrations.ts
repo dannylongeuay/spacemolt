@@ -152,6 +152,36 @@ export const migrations: { version: number; name: string; sql: string }[] = [
 				ADD COLUMN activity_credits jsonb NOT NULL DEFAULT '{}';
 		`,
 	},
+	{
+		version: 6,
+		name: "fuel prices",
+		sql: `
+			-- What a unit of fuel cost at each station, tax included, from the
+			-- last refuel there by any player (tax varies a lot by station).
+			CREATE TABLE fuel_prices (
+				base_id  text PRIMARY KEY,
+				per_unit double precision NOT NULL,
+				paid_at  timestamptz NOT NULL
+			);
+			-- Seed from the refuels already in the action log: units bought from
+			-- the station (not free faction or ally fuel) and what they cost.
+			INSERT INTO fuel_prices (base_id, per_unit, paid_at)
+			SELECT DISTINCT ON (base_id) base_id, cost / units, created_at
+			FROM (
+				SELECT data->>'base_id' AS base_id,
+					(data->>'total_cost')::double precision AS cost,
+					(data->>'fuel')::int
+						- coalesce((data->>'faction_fuel')::int, 0)
+						- coalesce((data->>'ally_fuel')::int, 0) AS units,
+					created_at
+				FROM player_actions
+				WHERE event_type = 'ship.refuel' AND data ? 'base_id'
+					AND data ? 'fuel' AND data ? 'total_cost'
+			) r
+			WHERE units > 0 AND cost > 0
+			ORDER BY base_id, created_at DESC;
+		`,
+	},
 ];
 
 /** Arbitrary constant for the migration advisory lock. */

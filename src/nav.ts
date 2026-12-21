@@ -144,8 +144,11 @@ export async function refuel(
 	const cost = d?.cost ?? (d?.market_cost ?? 0) + (d?.tax_amount ?? 0);
 	const base = account.location?.docked_at;
 	if (base && units > 0 && cost > 0) memory.recordFuelPrice(base, cost / units);
+	const where = base ? (memory.stationOfBase(base)?.name ?? base) : undefined;
+	const each =
+		units > 0 && cost > 0 ? `, ${(cost / units).toFixed(1)}cr/unit` : "";
 	log.info(
-		`refuelled${units > 0 ? ` ${units} units` : ""} (${cost || "?"}cr${d?.tax_amount ? `, ${d.tax_amount}cr of it tax` : ""})`,
+		`refuelled${units > 0 ? ` ${units} units` : ""}${where ? ` at ${where}` : ""} (${cost || "?"}cr${d?.tax_amount ? `, ${d.tax_amount}cr of it tax` : ""}${each})`,
 	);
 }
 

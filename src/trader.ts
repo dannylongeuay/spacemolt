@@ -1,6 +1,6 @@
 import type { Account } from "@spacemolt/lib";
 import { config } from "./config.ts";
-import { errMsg, log } from "./log.ts";
+import { errMsg, log, logChanged } from "./log.ts";
 import type { Memory, PoiInfo, Quote } from "./memory.ts";
 import { dockAt, goToPoi } from "./nav.ts";
 import type { Pilot } from "./pilot.ts";
@@ -127,12 +127,41 @@ export class Trader {
 		this.stored = stored;
 	}
 
+	/**
+	 * Read the markets of up to `tradeSurveyReads` stations in range not read
+	 * within `tradeMarketMaxAgeMs`, least recently read first, so trading
+	 * and goods sourcing have data before they need it. The World is shared:
+	 * every player benefits. Returns how many were read.
+	 */
+	async survey(): Promise<number> {
+		const stale = this.stations()
+			.map((s) => s.poi.baseId as string)
+			.filter((id) => !this.memory.market(id, config.tradeMarketMaxAgeMs))
+			.sort((a, b) => this.memory.marketReadAt(a) - this.memory.marketReadAt(b))
+			.slice(0, config.tradeSurveyReads);
+		let read = 0;
+		for (const id of stale) if (await this.marketOf(id)) read++;
+		if (stale.length)
+			logChanged(
+				"trade survey",
+				`trade: read ${read} of ${stale.length} stale market(s) in range${read < stale.length ? " (some reads failed)" : ""}`,
+			);
+		return read;
+	}
+
 	/** The best trade run in range, or undefined if none is worth `tradeMinProfit`. */
 	async find(): Promise<TradePlan | undefined> {
+		const none = (why: string) => {
+			logChanged(
+				"trade",
+				`trade: no run worth ${config.tradeMinProfit}cr: ${why}`,
+			);
+			return undefined;
+		};
 		const stations = this.stations();
-		if (!stations.length) return undefined;
+		if (!stations.length) return none("no dockable station in range");
 		const free = this.pilot.freeCargo();
-		if (free <= 0) return undefined;
+		if (free <= 0) return none("hold full");
 		const budget = Math.max(0, this.opts.budget());
 		const markets = new Map<string, ReadonlyMap<string, Quote>>();
 		for (const { poi } of stations) {
@@ -153,15 +182,23 @@ export class Trader {
 		};
 
 		let best: (TradePlan & { score: number }) | undefined;
+		/** The most profitable run short of `tradeMinProfit`, for the log. */
+		let nearest: (TradePlan & { score: number }) | undefined;
+		let spreads = 0;
 		const consider = (
 			plan: Omit<TradePlan, "profit" | "jumps" | "loaded">,
 			nFrom: number,
 		) => {
 			const n = nFrom + jumps(plan.from, plan.to);
 			if (!Number.isFinite(n)) return;
+			spreads++;
 			const profit =
 				plan.qty * (plan.sellAt - plan.buyAt) - n * config.tradeJumpCost;
-			if (profit < config.tradeMinProfit) return;
+			if (profit < config.tradeMinProfit) {
+				if (!nearest || profit > nearest.profit)
+					nearest = { ...plan, profit, jumps: n, loaded: false, score: 0 };
+				return;
+			}
 			const score = profit / (1 + n);
 			if (!best || score > best.score)
 				best = { ...plan, profit, jumps: n, loaded: false, score };
@@ -223,7 +260,12 @@ export class Trader {
 				}
 			}
 		}
-		if (!best) return undefined;
+		if (!best) {
+			const stored = [...this.stored.values()].reduce((n, m) => n + m.size, 0);
+			return none(
+				`${markets.size}/${stations.length} market(s) in range read, ${spreads} spread(s), ${stored} stored item(s)${budget > 0 ? `, budget ${Math.floor(budget)}cr` : ", no budget"}${nearest ? `; best: ${describe(nearest)}` : ""}`,
+			);
+		}
 		const { score: _, ...plan } = best;
 		return plan;
 	}

@@ -1,6 +1,6 @@
 import { SQL } from "bun";
 import { log } from "./log.ts";
-import type { Deposit, PoiInfo, SystemInfo } from "./memory.ts";
+import type { Deposit, PoiInfo, Quote, SystemInfo } from "./memory.ts";
 import { migrate } from "./migrations.ts";
 import type { StatsSample } from "./stats.ts";
 
@@ -10,6 +10,7 @@ export interface WorldSnapshot {
 	pois: PoiInfo[];
 	prices: { itemId: string; price: number; at: number }[];
 	empires: Record<string, string>;
+	markets: { baseId: string; at: number; quotes: Quote[] }[];
 }
 
 /** One finished mining run, for history. */
@@ -40,6 +41,7 @@ export interface WorldPersistence {
 	): Promise<void>;
 	savePrice(itemId: string, price: number, at: number): Promise<void>;
 	saveEmpire(systemId: string, empire: string): Promise<void>;
+	saveMarket(baseId: string, at: number, quotes: Quote[]): Promise<void>;
 }
 
 /** Writes of one player's own state; see Memory and Perf. */
@@ -83,14 +85,17 @@ export class Store implements WorldPersistence {
 	}
 
 	async loadWorld(): Promise<WorldSnapshot> {
-		const [systems, pois, yields, prices, empires] = await Promise.all([
-			this.sql`SELECT id, empire, connections, pois, charted_at FROM systems`,
-			this
-				.sql`SELECT id, system_id, type, name, base_id, deposits, seen_at FROM pois`,
-			this.sql`SELECT poi_id, filter_key, item_id, units FROM poi_yields`,
-			this.sql`SELECT item_id, price, observed_at FROM prices`,
-			this.sql`SELECT system_id, empire FROM empires`,
-		]);
+		const [systems, pois, yields, prices, empires, markets] = await Promise.all(
+			[
+				this.sql`SELECT id, empire, connections, pois, charted_at FROM systems`,
+				this
+					.sql`SELECT id, system_id, type, name, base_id, deposits, seen_at FROM pois`,
+				this.sql`SELECT poi_id, filter_key, item_id, units FROM poi_yields`,
+				this.sql`SELECT item_id, price, observed_at FROM prices`,
+				this.sql`SELECT system_id, empire FROM empires`,
+				this.sql`SELECT base_id, read_at, quotes FROM station_markets`,
+			],
+		);
 
 		const byPoi = new Map<string, Record<string, Record<string, number>>>();
 		for (const y of yields) {
@@ -129,6 +134,11 @@ export class Store implements WorldPersistence {
 					e.empire,
 				]),
 			),
+			markets: markets.map((m: Record<string, unknown>) => ({
+				baseId: m.base_id as string,
+				at: ms(m.read_at as Date) ?? 0,
+				quotes: m.quotes as Quote[],
+			})),
 		};
 	}
 
@@ -189,6 +199,15 @@ export class Store implements WorldPersistence {
 			ON CONFLICT (item_id) DO UPDATE SET
 				price = EXCLUDED.price, observed_at = EXCLUDED.observed_at
 			WHERE prices.observed_at <= EXCLUDED.observed_at`;
+	}
+
+	async saveMarket(baseId: string, at: number, quotes: Quote[]): Promise<void> {
+		await this.sql`
+			INSERT INTO station_markets (base_id, read_at, quotes)
+			VALUES (${baseId}, ${ts(at)}, ${this.sql.json(quotes)})
+			ON CONFLICT (base_id) DO UPDATE SET
+				read_at = EXCLUDED.read_at, quotes = EXCLUDED.quotes
+			WHERE station_markets.read_at <= EXCLUDED.read_at`;
 	}
 
 	async saveEmpire(systemId: string, empire: string): Promise<void> {

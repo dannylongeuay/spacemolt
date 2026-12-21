@@ -116,6 +116,20 @@ export const migrations: { version: number; name: string; sql: string }[] = [
 			);
 		`,
 	},
+	{
+		version: 4,
+		name: "station markets",
+		sql: `
+			-- Each station's last market read (best ask and bid per item, see
+			-- Quote in src/memory.ts), so trading and goods sourcing have data
+			-- right after a restart.
+			CREATE TABLE station_markets (
+				base_id text PRIMARY KEY,
+				read_at timestamptz NOT NULL,
+				quotes  jsonb NOT NULL
+			);
+		`,
+	},
 ];
 
 /** Arbitrary constant for the migration advisory lock. */

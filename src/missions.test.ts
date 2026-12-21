@@ -112,7 +112,16 @@ function fakeWorld(active: Active[] = [], max = 5) {
 		fallbacks++;
 		return true;
 	};
-	return { bot, pilot, memory, visits, calls, fallbacks: () => fallbacks };
+	return {
+		bot,
+		pilot,
+		memory,
+		world,
+		handlers,
+		visits,
+		calls,
+		fallbacks: () => fallbacks,
+	};
 }
 
 /** How often the bot flew a -> b -> a (or b -> a -> b) in a row. */
@@ -196,5 +205,54 @@ describe("trader", () => {
 		w.memory.recordMarket("base_b", [quote("gadget", 0, 30)]);
 		const trader = new Trader(w.pilot, { range: () => 2, budget: () => 0 });
 		expect(await trader.find()).toBeUndefined();
+	});
+
+	test("survey reads stale markets in range, then leaves them be", async () => {
+		const w = fakeWorld();
+		const read: string[] = [];
+		w.handlers.view_market = (args) => {
+			read.push((args as { base_id?: string }).base_id ?? "here");
+			return {
+				structuredContent: {
+					items: [
+						{
+							item_id: "gadget",
+							best_buy: 30,
+							best_buy_qty: 10,
+							buy_quantity: 10,
+							best_sell: 0,
+							sell_quantity: 0,
+						},
+					],
+				},
+			};
+		};
+		const trader = new Trader(w.pilot, { range: () => 2, budget: () => 0 });
+		expect(await trader.survey()).toBe(2);
+		expect(read.sort()).toEqual(["base_b", "here"]);
+		expect(w.memory.bid("base_b", "gadget", 60_000)?.price).toBe(30);
+		// Fresh now: nothing to read.
+		expect(await trader.survey()).toBe(0);
+	});
+
+	test("markets loaded from the store count as read then", () => {
+		const w = fakeWorld();
+		const at = Date.now() - 60_000;
+		w.world.load({
+			systems: [],
+			pois: [],
+			prices: [],
+			empires: {},
+			markets: [
+				{
+					baseId: "base_b",
+					at,
+					quotes: [{ itemId: "gadget", ask: 5, askQty: 3, bid: 0, bidQty: 0 }],
+				},
+			],
+		});
+		expect(w.memory.market("base_b", 120_000)?.get("gadget")?.ask).toBe(5);
+		expect(w.memory.market("base_b", 30_000)).toBeUndefined();
+		expect(w.memory.marketReadAt("base_b")).toBe(at);
 	});
 });

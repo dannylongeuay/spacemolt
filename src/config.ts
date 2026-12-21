@@ -139,6 +139,12 @@ export const config = {
 	tradeMinProfit: 500,
 	tradeBudgetShare: 0.25,
 	/**
+	 * Mission runners survey markets ahead of need: every `tradeSurveyMs`
+	 * (while docked) they read up to `tradeSurveyReads` stale markets in range.
+	 */
+	tradeSurveyMs: 10 * 60 * 1000,
+	tradeSurveyReads: 4,
+	/**
 	 * Mission runner: delivery goods not sold where the job is offered are
 	 * bought at the cheapest station in range seen selling them within this
 	 * long (a pickup stop on the way).

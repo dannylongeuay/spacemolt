@@ -58,6 +58,11 @@ export class MinerBot {
 	buyHulls: () => boolean = () => true;
 	/** Mining contracts taken from mission boards. */
 	readonly contracts: MiningContracts;
+	/**
+	 * Value ore nobody in range bids for at nothing, so only ore that sells is
+	 * mined (fallback mining: see index.ts).
+	 */
+	bidsOnly: () => boolean = () => false;
 	/** Hauls stored ore to stations that bid for it (miners; see index.ts). */
 	hauler?: Trader;
 	private haulCheckedAt = 0;
@@ -99,6 +104,7 @@ export class MinerBot {
 			(poi) => this.hopsToSell(poi),
 			(id) => this.contracts.bonus(id),
 			(id) => this.bestBid(id),
+			() => (this.bidsOnly() ? 0 : config.unbidValueShare),
 		);
 		this.contracts = new MiningContracts(pilot, () => this.minableOres());
 		this.shipyard = new Shipyard(
@@ -465,6 +471,23 @@ export class MinerBot {
 		}
 		await hauler.step();
 		return true;
+	}
+
+	/**
+	 * Does a station in range bid for ore at a belt in range? Undefined when
+	 * no market in range was read lately (no judgement).
+	 */
+	oreBuyers(): boolean | undefined {
+		this.bids = undefined;
+		const ores = this.minableOres();
+		let known = false;
+		for (const id of ores) {
+			const b = this.bestBid(id);
+			if (b === undefined) return undefined;
+			known = true;
+			if (b > 0) return true;
+		}
+		return known ? false : undefined;
 	}
 
 	async step(): Promise<void> {

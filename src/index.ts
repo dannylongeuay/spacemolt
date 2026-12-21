@@ -2,7 +2,7 @@ import { SpacemoltClient } from "@spacemolt/lib";
 import { MinerBot } from "./bot.ts";
 import { CombatBot } from "./combat.ts";
 import { config } from "./config.ts";
-import { errMsg, log, shutdown, withPlayer } from "./log.ts";
+import { errMsg, log, logChanged, shutdown, withPlayer } from "./log.ts";
 import { Memory, World } from "./memory.ts";
 import { MissionBot } from "./missions.ts";
 import { Pilot } from "./pilot.ts";
@@ -168,6 +168,7 @@ for (const account of accounts) {
 	});
 	// A miner hauls the ore it stored to stations that start bidding for it.
 	if (role === miner) miner.hauler = trader;
+	let surveyedAt = 0;
 	const trading = () =>
 		!!trader.plan || (fallbackKind === "trading" && Date.now() < fallbackUntil);
 	if (role !== miner) {
@@ -200,18 +201,34 @@ for (const account of accounts) {
 				return true;
 			}
 			if (miningPower(account, catalog) === 0) return false;
+			// Mining ore nobody buys only fills storage: wait instead.
+			if (miner.oreBuyers() === false) {
+				logChanged(
+					"fallback",
+					"no missions to run, no trade run, and no station in range bids for ore here; waiting",
+				);
+				return false;
+			}
 			fallbackKind = "mining";
 			fallbackUntil = Date.now() + config.fallbackWorkMs;
 			log.info(`no missions to run; mining for ${minutes} min meanwhile`);
 			return true;
 		};
-		// Fallback mining just mines: no touring boards for mining contracts.
+		// Fallback mining just mines (no touring boards for mining
+		// contracts), and only ore some station in range bids for.
 		miner.tourBoards = () => !fallbackMining();
+		miner.bidsOnly = fallbackMining;
 	}
 	const work =
 		role instanceof MissionBot
 			? {
 					step: async () => {
+						// Read stale markets in range ahead of need: trading and
+						// goods sourcing (and every other player) use them.
+						if (Date.now() - surveyedAt >= config.tradeSurveyMs) {
+							surveyedAt = Date.now();
+							await trader.survey().catch(() => 0);
+						}
 						// A run under way is finished even past the window: its
 						// goods are aboard. Then the next run, while the window lasts.
 						if (trading()) {

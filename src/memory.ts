@@ -109,7 +109,7 @@ export class World {
 	};
 	/** POIs found missing from where they were charted, until when. */
 	private readonly gone = new Map<string, number>();
-	/** Each station's market (best ask and bid per item), as last read (this run). */
+	/** Each station's market (best ask and bid per item), as last read (persisted). */
 	private readonly markets = new Map<
 		string,
 		{ at: number; items: Map<string, Quote> }
@@ -128,6 +128,11 @@ export class World {
 		for (const p of world.prices)
 			this.data.prices[p.itemId] = { price: p.price, at: p.at };
 		Object.assign(this.data.empires, world.empires);
+		for (const m of world.markets ?? [])
+			this.markets.set(m.baseId, {
+				at: m.at,
+				items: new Map(m.quotes.map((q) => [q.itemId, q])),
+			});
 	}
 
 	flush(): Promise<void> {
@@ -240,10 +245,17 @@ export class World {
 
 	/** Replace what a station's market was seen offering and bidding. */
 	recordMarket(baseId: string, quotes: Quote[]): void {
+		const at = Date.now();
 		this.markets.set(baseId, {
-			at: Date.now(),
+			at,
 			items: new Map(quotes.map((q) => [q.itemId, q])),
 		});
+		this.enqueue((s) => s.saveMarket(baseId, at, quotes));
+	}
+
+	/** When a station's market was last read (0 if never). */
+	marketReadAt(baseId: string): number {
+		return this.markets.get(baseId)?.at ?? 0;
 	}
 
 	/** A station's market, if read within `maxAgeMs`. */
@@ -398,6 +410,10 @@ export class Memory {
 		maxAgeMs: number,
 	): ReadonlyMap<string, Quote> | undefined {
 		return this.world.market(baseId, maxAgeMs);
+	}
+
+	marketReadAt(baseId: string): number {
+		return this.world.marketReadAt(baseId);
 	}
 
 	bid(

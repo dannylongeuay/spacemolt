@@ -48,6 +48,8 @@ export class Economy {
 		 * read (see `price`). Omit to value at the last price seen.
 		 */
 		private readonly bestBid?: (itemId: string) => number | undefined,
+		/** Share of its last price that ore nobody bids for is worth (see `price`). */
+		private readonly unbidShare: () => number = () => config.unbidValueShare,
 	) {}
 
 	/**
@@ -61,7 +63,7 @@ export class Economy {
 		if (bid) return bid;
 		const last =
 			this.memory.price(itemId) ?? this.catalog.item(itemId)?.base_value ?? 1;
-		return bid === 0 ? last * config.unbidValueShare : last;
+		return bid === 0 ? last * this.unbidShare() : last;
 	}
 
 	/** The current ship's fit. */

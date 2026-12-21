@@ -219,7 +219,8 @@ the same empty ones, and in between mines (and works mining contracts) for
 work spends at most `fallbackSpendShare` (5%) of its credits on mining kit,
 never going below the bootstrap goal (so a player short of money spends
 nothing), and skips the miner's tours of other boards for mining contracts:
-it just mines.
+it just mines, and only ore some station in range bids for (other ore is
+worth nothing to it). With no bid for any ore in range it waits instead.
 
 ## Trading
 
@@ -233,6 +234,14 @@ them, and must clear `tradeMinProfit` (500cr) after `tradeJumpCost` (100cr)
 per jump; the best profit per jump wins. Contraband is never traded. Each
 step flies one leg: buy (re-checking the ask on arrival) or withdraw, then
 sell into the bid; anything the bid no longer takes is listed or stored.
+When no run is worth it, it logs why (markets read, spreads, budget, and the
+best run short of the threshold).
+
+Mission runners also **survey** markets ahead of need: every
+`tradeSurveyMs` (10 min) they read up to `tradeSurveyReads` (4) markets in
+range not read lately, least recently read first. Station markets are kept
+in the store (`station_markets`), so trading and goods sourcing have data
+right after a restart.
 
 - **Mission runners** trade as fallback work, spending at most
   `tradeBudgetShare` (25%) of their credits on a load and never going below
@@ -327,8 +336,8 @@ Ctrl+C finishes the current action and stops. Shared tunables are in
 With `DATABASE_URL` set (Neon Postgres; `neon env pull` writes it to `.env`),
 the bot loads what it has learned at startup and writes changes in the
 background: charted systems, stations and belts, deposits, the ore mix mined at
-each belt (per set of extraction filters), market prices, and its measured
-mining speed. Every mining run is also recorded in `mining_runs`.
+each belt (per set of extraction filters), market prices, each station's
+last market read (best ask and bid per item), and its measured mining speed. Every mining run is also recorded in `mining_runs`.
 
 Every `statsEveryMs` (1h) each player logs a `stats:` line and writes a row
 to `player_stats`: credits, credits gained in the period (and per hour),

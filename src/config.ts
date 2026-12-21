@@ -124,6 +124,11 @@ export const config = {
 	huntRefuelBelow: 0.5,
 	elusiveMs: 2 * 60 * 60 * 1000,
 	/**
+	 * Hunter: a creature down to this share of its hull (or one volley) is
+	 * nearly dead: always a target, never written off as got away.
+	 */
+	nearlyDeadShare: 0.25,
+	/**
 	 * Hunter: attack a pirate crew (every ship of it at the POI joins) only
 	 * if it has at most this many ships...
 	 */

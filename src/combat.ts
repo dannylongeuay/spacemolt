@@ -594,7 +594,10 @@ export class CombatBot {
 				pass("already fighting");
 				continue;
 			}
-			if ((this.elusive.get(norm(c.species)) ?? 0) > Date.now()) {
+			if (
+				!this.nearlyDead(c) &&
+				(this.elusive.get(norm(c.species)) ?? 0) > Date.now()
+			) {
 				pass("got away before");
 				continue;
 			}
@@ -815,8 +818,16 @@ export class CombatBot {
 			?.structuredContent;
 		if (!nearby) return false;
 		const still = nearby.creatures.find((n) => n.creature_id === c.creature_id);
-		if (still) return still.hull >= c.hull;
+		if (still) return !this.nearlyDead(still) && still.hull >= c.hull;
 		return !(await this.killedHere(c.name));
+	}
+
+	/** Down to a sliver of hull (or one volley): finish it off. */
+	private nearlyDead(c: Creature): boolean {
+		return (
+			c.hull <= c.max_hull * config.nearlyDeadShare ||
+			c.hull <= this.firepower()
+		);
 	}
 
 	/** Whether a wreck of its kill by this name lies here. */

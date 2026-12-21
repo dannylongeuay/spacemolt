@@ -120,7 +120,8 @@ booster and repair kits, then:
    A target it can't bring into reach within `combatChaseMs`, or one that
    leaves the battle alive (no wreck) or stays unhurt, has got away: it
    breaks off and leaves that species alone for `elusiveMs`. A creature that
-   breaks off wounded and stays is simply attacked again.
+   breaks off wounded and stays is simply attacked again, and one down to
+   `nearlyDeadShare` (a quarter) of its hull or one volley is always a target.
 
 ## Smuggler
 

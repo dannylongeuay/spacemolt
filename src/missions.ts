@@ -1,44 +1,29 @@
 import type { Account } from "@spacemolt/lib";
 import { config } from "./config.ts";
-import { isMining } from "./contracts.ts";
-import { log, sleep } from "./log.ts";
+import {
+	type Active,
+	type Fixer,
+	freeSlots,
+	isMining,
+	type MissionDesk,
+	type Missions,
+	type Offer,
+	skipKey,
+	Tally,
+} from "./desk.ts";
+import { errMsg, log, sleep } from "./log.ts";
 import type { Memory, PoiInfo } from "./memory.ts";
-import { chartCurrentSystem, dockAt, goToPoi, goToSystem } from "./nav.ts";
+import {
+	chartCurrentSystem,
+	dockAt,
+	goToPoi,
+	goToSystem,
+	systemEmpire,
+} from "./nav.ts";
+import type { Pilot } from "./pilot.ts";
 import type { Profile } from "./players.ts";
 import { Reach } from "./reach.ts";
 import { type Catalog, recordMarketPrices, sellCargo } from "./trade.ts";
-
-type Commands = Account["commands"]["spacemolt"];
-type Offer = NonNullable<
-	Awaited<ReturnType<Commands["get_missions"]>>["structuredContent"]
->["missions"][number];
-type Missions = {
-	active: Active[];
-	max_missions: number;
-};
-type Active = {
-	mission_id: string;
-	template_id?: string;
-	title: string;
-	type: string;
-	percent_complete: number;
-	expires_in_ticks: number;
-	no_expiry?: boolean;
-	rewards: { credits: number };
-	objectives?: Progress[];
-};
-type Progress = {
-	completed: boolean;
-	current: number;
-	required: number;
-	description: string;
-	type: string;
-	item_id?: string;
-	in_cargo?: number;
-	system_id?: string;
-	target_base?: string;
-	target_player?: string;
-};
 
 /** Mission kinds the runner does not take: combat, smuggling, salvage, pooled. */
 const UNSUPPORTED =
@@ -59,14 +44,6 @@ const MARKET_OBJECTIVE = /^(buy|sell)_item$/;
 const VISIT_OBJECTIVE = /visit|dock_at_base/;
 /** Objective types an explorer flies: visits, docking and system surveys. */
 const EXPLORE_OBJECTIVE = /visit|dock_at_base|survey_system/;
-
-/** Shared fixer-network account: courier cargo is lent against it. */
-interface Fixer {
-	/** Unpaid liability for courier cargo that was lost or never delivered. */
-	debt: number;
-	/** Allowance left for more courier cargo. */
-	available: number;
-}
 
 /** Where an objective sends the ship. */
 interface Destination {
@@ -91,15 +68,22 @@ interface Destination {
  * `smugglerOpenSlots` mission slots free for smuggling jobs.
  */
 export class MissionBot {
+	private readonly account: Account;
+	private readonly profile: Profile;
+	private readonly memory: Memory;
+	private readonly catalog: Catalog;
+	private readonly desk: MissionDesk;
+	private readonly signal: AbortSignal;
 	private readonly home: string;
 	/** When each station's board was last read, by base id. */
 	private readonly boardReadAt = new Map<string, number>();
-	/** Base each mission was accepted at, by mission id (this run). */
-	private readonly acceptedAt = new Map<string, string>();
 	/** Missions (template or mission ids) given up on: never re-accepted. */
 	private readonly skip = new Set<string>();
-	/** Jumps to systems from the current one, cleared every step. */
+	/** Jumps to systems from the current one by `find_route`, cleared every step. */
 	private readonly routeCache = new Map<string, number | null>();
+	/** Jumps over charted connections from `localFrom`, cleared every step. */
+	private local = new Map<string, number>();
+	private localFrom?: string;
 	/** Starter mode: visit jobs still have somewhere to go. */
 	private starterPending = true;
 	/** Takes smuggling jobs only (role "smuggler"). */
@@ -148,17 +132,19 @@ export class MissionBot {
 	private lastFallback = 0;
 
 	constructor(
-		private readonly account: Account,
-		private readonly profile: Profile,
-		private readonly memory: Memory,
-		private readonly catalog: Catalog,
-		private readonly signal: AbortSignal,
-		private readonly mode: MissionMode = profile.role === "smuggler" ||
-		profile.role === "explorer"
-			? profile.role
+		private readonly pilot: Pilot,
+		private readonly mode: MissionMode = pilot.profile.role === "smuggler" ||
+		pilot.profile.role === "explorer"
+			? pilot.profile.role
 			: "missions",
 	) {
-		this.home = profile.homeSystem ?? account.location?.system_id ?? "unknown";
+		this.account = pilot.account;
+		this.profile = pilot.profile;
+		this.memory = pilot.memory;
+		this.catalog = pilot.catalog;
+		this.desk = pilot.desk;
+		this.signal = pilot.signal;
+		this.home = pilot.home;
 		this.smuggler = mode === "smuggler";
 	}
 
@@ -216,37 +202,20 @@ export class MissionBot {
 		return value * config.customsFineMultiplier;
 	}
 
-	private get s(): Commands {
-		return this.account.commands.spacemolt;
-	}
-
 	private get here(): string | undefined {
-		return this.account.location?.system_id ?? undefined;
+		return this.pilot.here;
 	}
 
 	private get dockedBase(): string | undefined {
-		return this.account.location?.docked_at ?? undefined;
-	}
-
-	private freeCargo(): number {
-		const s = this.account.ship;
-		return s ? s.cargo_capacity - s.cargo_used : 0;
-	}
-
-	private inCargo(itemId: string): number {
-		return (this.account.cargo ?? [])
-			.filter((c) => c.item_id === itemId)
-			.reduce((n, c) => n + c.quantity, 0);
-	}
-
-	/** Cargo space one unit of an item takes (modules take several). */
-	private sizeOf(itemId: string): number {
-		return this.catalog.item(itemId)?.size ?? 1;
+		return this.pilot.dockedBase;
 	}
 
 	/** Goods aboard not already promised to an accepted mission. */
 	private spareInCargo(itemId: string): number {
-		return Math.max(0, this.inCargo(itemId) - (this.reserved.get(itemId) ?? 0));
+		return Math.max(
+			0,
+			this.pilot.inCargo(itemId) - (this.reserved.get(itemId) ?? 0),
+		);
 	}
 
 	private clearReservations(): void {
@@ -264,7 +233,7 @@ export class MissionBot {
 			if (qty <= 0) continue;
 			const aboard = Math.min(this.spareInCargo(item), qty);
 			this.reserved.set(item, (this.reserved.get(item) ?? 0) + aboard);
-			this.pendingCargo += (qty - aboard) * this.sizeOf(item);
+			this.pendingCargo += (qty - aboard) * this.pilot.sizeOf(item);
 		}
 	}
 
@@ -286,19 +255,26 @@ export class MissionBot {
 				: config.missionMinCredits;
 	}
 
-	private stationOfBase(baseId: string): PoiInfo | undefined {
-		return this.memory.pois().find((p) => p.baseId === baseId);
+	private stationName(baseId: string): string {
+		return this.memory.stationOfBase(baseId)?.name ?? baseId;
 	}
 
 	/** Jumps from here to a system (charted connections, else find_route). */
 	private async jumps(systemId: string): Promise<number | null> {
 		const here = this.here;
 		if (!here || here === systemId) return 0;
+		// The charted map answers almost every query without a server call.
+		if (this.localFrom !== here) {
+			this.localFrom = here;
+			this.local = this.memory.distances(here);
+		}
+		const known = this.local.get(systemId);
+		if (known !== undefined) return known;
 		const key = `${here}>${systemId}`;
 		if (this.routeCache.has(key)) return this.routeCache.get(key) ?? null;
 		let n: number | null = null;
 		try {
-			const plan = (await this.s.find_route({ id: systemId }))
+			const plan = (await this.pilot.s.find_route({ id: systemId }))
 				.structuredContent;
 			if (plan?.found)
 				n = plan.route.filter((h) => h.system_id !== here).length;
@@ -310,15 +286,8 @@ export class MissionBot {
 	}
 
 	/** Owning empire of a system ("" = unclaimed, lawless). */
-	private async empireOf(systemId: string): Promise<string> {
-		const known =
-			this.memory.empire(systemId) ?? this.memory.system(systemId)?.empire;
-		if (known !== undefined) return known;
-		const sc = (await this.s.inspect({ id: systemId }).catch(() => undefined))
-			?.structuredContent as { system?: { empire?: string } } | undefined;
-		const empire = sc?.system?.empire ?? "";
-		this.memory.recordEmpire(systemId, empire);
-		return empire;
+	private empireOf(systemId: string): Promise<string> {
+		return systemEmpire(this.account, this.memory, systemId);
 	}
 
 	private destOf(o: {
@@ -329,21 +298,13 @@ export class MissionBot {
 		const baseId = o.target_base_id ?? o.target_base;
 		const systemId =
 			o.system_id ??
-			(baseId ? this.stationOfBase(baseId)?.systemId : undefined);
+			(baseId ? this.memory.stationOfBase(baseId)?.systemId : undefined);
 		return { systemId, baseId };
-	}
-
-	private async missions(): Promise<Missions> {
-		const sc = (await this.s.get_active_missions()).structuredContent as
-			| { missions?: Missions }
-			| undefined;
-		return sc?.missions ?? { active: [], max_missions: 5 };
 	}
 
 	/** Why an offer is not taken, or undefined to take it. */
 	private async rejectReason(offer: Offer): Promise<string | undefined> {
-		if (this.skip.has(offer.template_id ?? offer.mission_id))
-			return "given up before";
+		if (this.skip.has(skipKey(offer))) return "given up before";
 		const gate = this.skillGates.get(this.kindOf(offer));
 		if (gate && (this.skills.get(gate.skill) ?? 0) < gate.level)
 			return `needs ${gate.skill} ${gate.level}`;
@@ -401,7 +362,7 @@ export class MissionBot {
 			if (o.item_id)
 				units +=
 					Math.max(0, (o.quantity ?? 0) - this.spareInCargo(o.item_id)) *
-					this.sizeOf(o.item_id);
+					this.pilot.sizeOf(o.item_id);
 			// Goods are delivered to a station; anything else needs a system.
 			if (o.item_id && !dest.baseId)
 				return `objective ${o.type} has no target station`;
@@ -420,8 +381,8 @@ export class MissionBot {
 		}
 		// Provided goods also take cargo space.
 		for (const [item, q] of Object.entries(offer.provided_items ?? {}))
-			units += q * this.sizeOf(item);
-		if (units > this.freeCargo() - this.pendingCargo)
+			units += q * this.pilot.sizeOf(item);
+		if (units > this.pilot.freeCargo() - this.pendingCargo)
 			return `needs ${units} cargo space`;
 		const goods = await this.goodsCost(offer);
 		if (typeof goods === "string") return goods;
@@ -473,19 +434,6 @@ export class MissionBot {
 		return out;
 	}
 
-	/** Repair and refuel. Assumes docked. */
-	private async service(): Promise<void> {
-		const ship = this.account.ship;
-		if (ship && ship.hull < ship.max_hull * config.repairBelow) {
-			const r = await this.s.repair({}).catch(() => undefined);
-			if (r) log.info(`repaired hull (${r.delta?.details?.cost ?? "?"}cr)`);
-		}
-		if (ship && ship.fuel < ship.max_fuel * config.refuelBelow) {
-			const r = await this.s.refuel({}).catch(() => undefined);
-			if (r) log.info(`refuelled (${r.delta?.details?.cost ?? "?"}cr)`);
-		}
-	}
-
 	/** Sell cargo no active mission needs (e.g. leftovers of dropped ones). */
 	private async sellSpare(missions: Missions): Promise<void> {
 		const keep = new Set<string>();
@@ -496,10 +444,7 @@ export class MissionBot {
 		);
 		if (!spare) return;
 		await sellCargo(this.account, this.memory, this.catalog, keep).catch(
-			(err) =>
-				log.info(
-					`selling spare cargo: ${err instanceof Error ? err.message : err}`,
-				),
+			(err) => log.info(`selling spare cargo: ${errMsg(err)}`),
 		);
 	}
 
@@ -526,67 +471,39 @@ export class MissionBot {
 						o.item_id,
 						(used.get(o.item_id) ?? 0) + o.required - o.current,
 					);
-			try {
-				const r = (await this.s.complete_mission({ id: m.mission_id })).delta
-					?.details;
-				done++;
-				const xp = Object.entries(r?.skill_xp_gained ?? {})
-					.map(([k, v]) => `${v} ${k}`)
-					.join(", ");
-				log.info(
-					`completed "${m.title}": +${r?.credits_earned ?? 0}cr${xp ? `, xp ${xp}` : ""} (credits ${this.account.credits})`,
-				);
-				if (r?.chain_next && this.mode !== "starter")
-					await this.accept(r.chain_next, "next in chain");
-				this.couriers.delete(m.mission_id);
-			} catch (err) {
-				// Not actually done yet (e.g. progress lags): try again later.
-				log.info(
-					`"${m.title}" not ready: ${err instanceof Error ? err.message : err}`,
-				);
-			}
+			// Refused: not actually done yet (e.g. progress lags); try later.
+			const r = await this.desk.complete(m);
+			if (!r) continue;
+			done++;
+			this.couriers.delete(m.mission_id);
+			if (r.chain_next && this.mode !== "starter")
+				await this.accept(r.chain_next, "next in chain");
 		}
 		return done;
 	}
 
 	/**
-	 * Accept a mission by template id, or by mission id for one-off offers
-	 * (`instance`: generated jobs like black-market orders and creature-part
-	 * requests carry no template id, and the server only finds them by `id`).
+	 * Accept an offer, or a template id (`chain_next`). A refusal for a missing
+	 * skill gates that kind of job (see `kindOf`) until the pilot has it.
 	 * Returns the accepted mission's id, or undefined if it was refused.
 	 */
 	private async accept(
-		id: string,
+		offer: Offer | string,
 		why: string,
-		instance = false,
-		/** Kind of job (see `kindOf`), to remember a skill it turns out to need. */
-		kind?: string,
 	): Promise<string | undefined> {
-		try {
-			const r = (
-				await this.s.accept_mission(instance ? { id } : { template_id: id })
-			).delta?.details;
-			log.info(`accepted "${r?.title ?? id}" (${why})`);
-			if (r?.mission_id && this.dockedBase)
-				this.acceptedAt.set(r.mission_id, this.dockedBase);
-			return r?.mission_id ?? id;
-		} catch (err) {
+		const r = await this.desk.accept(offer, why);
+		if ("missionId" in r) return r.missionId;
+		const need = /require[sd]? (\w+) level (\d+)/i.exec(r.error);
+		if (typeof offer !== "string" && need?.[1] && need[2]) {
+			const kind = this.kindOf(offer);
+			const gate = { skill: need[1].toLowerCase(), level: Number(need[2]) };
+			this.skillGates.set(kind, gate);
 			log.info(
-				`could not accept ${id}: ${err instanceof Error ? err.message : err}`,
+				`skipping "${kind}" jobs until ${gate.skill} reaches level ${gate.level}`,
 			);
-			const need = /require[sd]? (\w+) level (\d+)/i.exec(
-				err instanceof Error ? err.message : String(err),
-			);
-			if (kind && need?.[1] && need[2]) {
-				const gate = { skill: need[1].toLowerCase(), level: Number(need[2]) };
-				this.skillGates.set(kind, gate);
-				log.info(
-					`skipping "${kind}" jobs until ${gate.skill} reaches level ${gate.level}`,
-				);
-			}
-			this.skip.add(id);
-			return undefined;
 		}
+		this.skip.add(typeof offer === "string" ? offer : skipKey(offer));
+		return undefined;
 	}
 
 	/**
@@ -616,7 +533,8 @@ export class MissionBot {
 		// Cargo we already hold that someone bids for covers the sale.
 		const held = sell
 			? items.find(
-					(i) => i.buy_quantity >= sell && this.inCargo(i.item_id) >= sell,
+					(i) =>
+						i.buy_quantity >= sell && this.pilot.inCargo(i.item_id) >= sell,
 				)
 			: undefined;
 		const n = held ? buy : Math.max(buy, sell);
@@ -627,8 +545,7 @@ export class MissionBot {
 				if (i.best_sell <= 0 || i.sell_quantity < n) continue;
 				if (sellHere && (i.best_buy <= 0 || i.buy_quantity < sellHere))
 					continue;
-				const size = this.catalog.item(i.item_id)?.size ?? 1;
-				if (size * n > this.freeCargo()) continue;
+				if (this.pilot.sizeOf(i.item_id) * n > this.pilot.freeCargo()) continue;
 				const cost = i.best_sell * n - i.best_buy * sellHere;
 				if (i.best_sell * n > credits) continue;
 				if (!pick || cost < pick.cost) pick = { id: i.item_id, cost };
@@ -641,19 +558,19 @@ export class MissionBot {
 		}
 		try {
 			if (pick) {
-				await this.s.buy({ id: pick.id, quantity: n });
+				await this.pilot.s.buy({ id: pick.id, quantity: n });
 				log.info(`market practice: bought ${n} ${pick.id}`);
 			}
 			const sellId = held?.item_id ?? (sellHere ? pick?.id : undefined);
 			if (sellId) {
-				const r = await this.s.sell({ id: sellId, quantity: sell });
+				const r = await this.pilot.s.sell({ id: sellId, quantity: sell });
 				log.info(
 					`market practice: sold ${sell} ${sellId} (+${r.delta?.details?.total_earned ?? "?"}cr)`,
 				);
 			}
 			return true;
 		} catch (err) {
-			log.info(`market practice: ${err instanceof Error ? err.message : err}`);
+			log.info(`market practice: ${errMsg(err)}`);
 			return false;
 		}
 	}
@@ -667,14 +584,15 @@ export class MissionBot {
 	private async starterStep(): Promise<boolean> {
 		// Only look when docked anyway, or when visits are under way.
 		if (!this.dockedBase && !this.starterPending) return false;
-		let missions = await this.missions();
+		let missions = await this.desk.missions();
 		if (this.dockedBase) {
-			if (await this.turnIn(missions.active)) missions = await this.missions();
-			if (await this.fillSlots(missions)) missions = await this.missions();
+			if (await this.turnIn(missions.active))
+				missions = await this.desk.missions();
+			if (await this.fillSlots(missions)) missions = await this.desk.missions();
 			if (await this.marketPractice(missions.active)) {
-				missions = await this.missions();
+				missions = await this.desk.missions();
 				if (await this.turnIn(missions.active))
-					missions = await this.missions();
+					missions = await this.desk.missions();
 			}
 		}
 		const visits = missions.active.filter(
@@ -683,11 +601,15 @@ export class MissionBot {
 		const dest = await this.nextDestination(visits);
 		this.starterPending = !!dest;
 		if (!dest) return false;
-		log.info(
-			`starter job: heading to ${dest.baseId ? (this.stationOfBase(dest.baseId)?.name ?? dest.baseId) : dest.systemId}`,
-		);
+		log.info(`starter job: heading to ${this.describe(dest)}`);
 		await this.goTo(dest);
 		return true;
+	}
+
+	private describe(dest: Destination): string {
+		return dest.baseId
+			? this.stationName(dest.baseId)
+			: (dest.systemId ?? "nowhere");
 	}
 
 	/**
@@ -703,15 +625,15 @@ export class MissionBot {
 				(o) =>
 					!o.completed &&
 					o.item_id &&
-					o.current + this.inCargo(o.item_id) < o.required,
+					o.current + this.pilot.inCargo(o.item_id) < o.required,
 			);
 			if (!lost) continue;
-			log.warn(
-				`"${m.title}": ${lost.item_id} no longer aboard (seized?); abandoning, the loss becomes fixer debt`,
-			);
 			this.couriers.delete(m.mission_id);
-			this.skip.add(m.template_id ?? m.mission_id);
-			await this.s.abandon_mission({ id: m.mission_id }).catch(() => {});
+			this.skip.add(skipKey(m));
+			await this.desk.abandon(
+				m,
+				`${lost.item_id} no longer aboard (seized?); the loss becomes fixer debt`,
+			);
 			dropped = true;
 		}
 		return dropped;
@@ -731,9 +653,7 @@ export class MissionBot {
 			log.info(`repaid ${debt}cr fixer debt`);
 			this.fixer = { ...this.fixer, debt: 0 };
 		} catch (err) {
-			log.info(
-				`repaying fixer debt: ${err instanceof Error ? err.message : err}`,
-			);
+			log.info(`repaying fixer debt: ${errMsg(err)}`);
 		}
 	}
 
@@ -753,15 +673,19 @@ export class MissionBot {
 				const want = o.required - o.current;
 				const aboard = Math.min(
 					want,
-					Math.max(0, this.inCargo(o.item_id) - (used.get(o.item_id) ?? 0)),
+					Math.max(
+						0,
+						this.pilot.inCargo(o.item_id) - (used.get(o.item_id) ?? 0),
+					),
 				);
 				used.set(o.item_id, (used.get(o.item_id) ?? 0) + want);
 				const need = want - aboard;
 				if (need <= 0) continue;
 				let ok = false;
-				if (need * this.sizeOf(o.item_id) > this.freeCargo())
+				const size = this.pilot.sizeOf(o.item_id);
+				if (need * size > this.pilot.freeCargo())
 					log.info(
-						`no room for ${need} ${o.item_id} (size ${this.sizeOf(o.item_id)} each, ${this.freeCargo()} free)`,
+						`no room for ${need} ${o.item_id} (size ${size} each, ${this.pilot.freeCargo()} free)`,
 					);
 				else
 					try {
@@ -778,27 +702,22 @@ export class MissionBot {
 							(this.account.credits ?? 0) - est.total_cost >=
 								config.creditReserve
 						) {
-							const before = this.inCargo(o.item_id);
-							await this.s.buy({ id: o.item_id, quantity: need });
-							const got = this.inCargo(o.item_id) - before;
+							const before = this.pilot.inCargo(o.item_id);
+							await this.pilot.s.buy({ id: o.item_id, quantity: need });
+							const got = this.pilot.inCargo(o.item_id) - before;
 							log.info(
 								`bought ${got > 0 && got < need ? `${got} of ${need}` : need} ${o.item_id} for "${m.title}" (${est.total_cost}cr)`,
 							);
 							ok = true;
 						}
 					} catch (err) {
-						log.info(
-							`buying ${o.item_id}: ${err instanceof Error ? err.message : err}`,
-						);
+						log.info(`buying ${o.item_id}: ${errMsg(err)}`);
 					}
 				// Only give up where it was accepted: another station on the way
 				// may simply not sell these goods.
-				if (!ok && this.acceptedAt.get(m.mission_id) === this.dockedBase) {
-					log.info(
-						`abandoning "${m.title}": can't source ${need} ${o.item_id} here`,
-					);
-					this.skip.add(m.template_id ?? m.mission_id);
-					await this.s.abandon_mission({ id: m.mission_id }).catch(() => {});
+				if (!ok && this.desk.acceptedAt.get(m.mission_id) === this.dockedBase) {
+					this.skip.add(skipKey(m));
+					await this.desk.abandon(m, `can't source ${need} ${o.item_id} here`);
 					break;
 				}
 			}
@@ -809,22 +728,22 @@ export class MissionBot {
 	private async fillSlots(missions: Missions): Promise<number> {
 		const baseId = this.dockedBase;
 		if (!baseId) return 0;
-		const free = missions.max_missions - missions.active.length;
-		if (free <= 0) return 0;
+		const free = freeSlots(missions);
 		const last = this.boardReadAt.get(baseId) ?? 0;
 		if (Date.now() - last < config.boardRefreshMs) return 0;
 		this.boardReadAt.set(baseId, Date.now());
-
-		let offers: Offer[];
-		try {
-			const sc = (await this.s.get_missions()).structuredContent;
-			offers = sc?.missions ?? [];
-			const fixer = (sc as { fixer?: Fixer } | undefined)?.fixer;
-			if (fixer) this.fixer = { debt: fixer.debt, available: fixer.available };
-		} catch (err) {
-			log.info(`no mission board: ${err instanceof Error ? err.message : err}`);
+		// No free slot: the board needn't be read, but it still counts as
+		// visited (else `staleBoard` sends it back here forever) and toward a
+		// dry tour when nothing it holds is work.
+		if (free <= 0) {
+			this.noteBoard(0, missions.active);
 			return 0;
 		}
+
+		const board = await this.desk.readBoard();
+		if (!board) return 0;
+		const { offers } = board;
+		if (board.fixer) this.fixer = board.fixer;
 		if (this.skillGates.size) await this.readSkills();
 		// Goods already promised to running missions aren't spare.
 		this.clearReservations();
@@ -838,16 +757,11 @@ export class MissionBot {
 			);
 		const route = this.activeSystems(missions.active);
 		const doable: { offer: Offer; score: number }[] = [];
-		const skipped = new Map<string, number>();
+		const skipped = new Tally();
 		for (const offer of offers) {
 			const why = await this.rejectReason(offer);
-			if (why) {
-				// Group "3 jumps away", "pays 150cr" etc. by their wording.
-				const key = why.replace(/\d+/g, "N");
-				skipped.set(key, (skipped.get(key) ?? 0) + 1);
-				continue;
-			}
-			doable.push({ offer, score: await this.score(offer, route) });
+			if (why) skipped.add(why);
+			else doable.push({ offer, score: await this.score(offer, route) });
 		}
 		// A smuggler takes smuggling jobs first; other jobs are fallback work.
 		doable.sort(
@@ -857,13 +771,7 @@ export class MissionBot {
 						Number(this.isSmuggling(a.offer))
 					: 0) || b.score - a.score,
 		);
-		const reasons = [...skipped]
-			.sort((a, b) => b[1] - a[1])
-			.map(([why, n]) => `${n} ${why}`)
-			.join("; ");
-		log.info(
-			`board: ${offers.length} missions, ${doable.length} doable, ${free} slot(s) free${reasons ? ` (skipped: ${reasons})` : ""}`,
-		);
+		this.desk.logBoard("", offers.length, doable.length, free, skipped);
 		let taken = 0;
 		// Fallback work never fills the slots kept open for smuggling jobs
 		// (until reach 2: then any job beats an empty slot).
@@ -885,12 +793,9 @@ export class MissionBot {
 				}
 			}
 			const cost = await this.goodsCost(offer);
-			const id = offer.template_id ?? offer.mission_id;
 			const missionId = await this.accept(
-				id,
+				offer,
 				`${offer.rewards.credits}cr, ${offer.type}${liability ? `, ${liability}cr liability` : ""}`,
-				!offer.template_id,
-				this.kindOf(offer),
 			);
 			if (!missionId) continue;
 			this.vetted.add(missionId);
@@ -898,7 +803,7 @@ export class MissionBot {
 			this.reserve(this.goodsOf(offer.objectives ?? []));
 			if (offer.provided_items)
 				for (const [item, q] of Object.entries(offer.provided_items))
-					this.pendingCargo += q * this.sizeOf(item);
+					this.pendingCargo += q * this.pilot.sizeOf(item);
 			if (typeof cost === "number") this.pendingCost += cost;
 			if (fallback) fallbackRoom--;
 			if (offer.provided_items) {
@@ -907,10 +812,18 @@ export class MissionBot {
 			}
 		}
 		this.clearReservations();
-		// A board with nothing for it while idle counts toward a dry tour.
-		// Mining contracts and market practice left from bootstrapping are not
-		// work it does: holding them still leaves it idle.
-		const working = missions.active.filter(
+		this.noteBoard(taken, missions.active);
+		return taken;
+	}
+
+	/**
+	 * A board read (or passed with full slots): one with nothing for it while
+	 * idle counts toward a dry tour. Mining contracts and market practice left
+	 * from bootstrapping are not work it does: holding them still leaves it
+	 * idle.
+	 */
+	private noteBoard(taken: number, active: Active[]): void {
+		const working = active.filter(
 			(m) => !isMining(m.type) && !this.isMarketJob(m),
 		).length;
 		this.dryBoards = taken || working ? 0 : this.dryBoards + 1;
@@ -922,12 +835,11 @@ export class MissionBot {
 				`${this.dryBoards} boards in a row with nothing doable; roaming up to ${this.range} jumps`,
 			);
 		}
-		return taken;
 	}
 
 	/** Refresh skill levels (for skill-gated kinds of job). */
 	private async readSkills(): Promise<void> {
-		const sc = (await this.s.get_skills().catch(() => undefined))
+		const sc = (await this.pilot.s.get_skills().catch(() => undefined))
 			?.structuredContent as
 			| { skills?: Record<string, { level?: number }> }
 			| undefined;
@@ -1012,9 +924,8 @@ export class MissionBot {
 			this.clearReservations();
 			const why = await this.rejectReason(asOffer);
 			if (!why || /^(pays |given up|goods |can't afford)/.test(why)) continue;
-			log.info(`abandoning "${m.title}": ${why}`);
-			this.skip.add(m.template_id ?? m.mission_id);
-			await this.s.abandon_mission({ id: m.mission_id }).catch(() => {});
+			this.skip.add(skipKey(m));
+			await this.desk.abandon(m, why);
 			dropped = true;
 		}
 		return dropped;
@@ -1039,7 +950,7 @@ export class MissionBot {
 				if (!o.item_id && dest.baseId && dest.baseId === this.dockedBase) {
 					if (this.stalled.get(key) !== done)
 						log.info(
-							`"${m.title}": docking at ${this.stationOfBase(dest.baseId)?.name ?? dest.baseId} didn't count yet; trying its other stops first`,
+							`"${m.title}": docking at ${this.stationName(dest.baseId)} didn't count yet; trying its other stops first`,
 						);
 					this.stalled.set(key, done);
 				}
@@ -1057,13 +968,13 @@ export class MissionBot {
 	private async goTo(dest: Destination): Promise<void> {
 		if (!dest.systemId) return;
 		if (this.here !== dest.systemId) {
-			if (this.dockedBase) await this.s.undock();
+			if (this.dockedBase) await this.pilot.s.undock();
 			await goToSystem(this.account, this.memory, dest.systemId);
 		}
 		if (this.here && !this.memory.system(this.here))
 			await chartCurrentSystem(this.account, this.memory);
 		const station =
-			(dest.baseId && this.stationOfBase(dest.baseId)) ||
+			(dest.baseId && this.memory.stationOfBase(dest.baseId)) ||
 			this.memory.stationsIn(dest.systemId)[0];
 		if (!station) {
 			log.info(`no station in ${dest.systemId}; objective reached in space`);
@@ -1092,38 +1003,11 @@ export class MissionBot {
 			if (now - (this.boardReadAt.get(poi.baseId) ?? 0) < refresh) continue;
 			const n = await this.jumps(poi.systemId);
 			if (n === null || n > this.range) continue;
-			if (!(await this.empireOf(poi.systemId))) continue;
-			if (!best || n < best.n) best = { poi, n };
-		}
-		return best?.poi;
-	}
-
-	/** Nearest known station it may dock at, in policed space. */
-	private async nearestStation(): Promise<PoiInfo | undefined> {
-		let best: { poi: PoiInfo; n: number } | undefined;
-		for (const poi of this.memory.pois()) {
-			if (!poi.baseId || !this.memory.canDock(poi.baseId)) continue;
-			const n = await this.jumps(poi.systemId);
-			if (n === null || (best && n >= best.n)) continue;
+			if (best && n >= best.n) continue;
 			if (!(await this.empireOf(poi.systemId))) continue;
 			best = { poi, n };
 		}
 		return best?.poi;
-	}
-
-	private async dockHere(): Promise<boolean> {
-		if (this.dockedBase) return true;
-		const here = this.here;
-		if (here && !this.memory.system(here))
-			await chartCurrentSystem(this.account, this.memory);
-		const station =
-			(here && this.memory.stationsIn(here)[0]) ||
-			this.memory.stationsIn(this.home)[0] ||
-			(await this.nearestStation());
-		if (!station) return false;
-		await goToPoi(this.account, this.memory, station.id);
-		await dockAt(this.account, this.memory, station);
-		return true;
 	}
 
 	/** One decision: hand in, take missions, fly, explore or wait. */
@@ -1137,38 +1021,42 @@ export class MissionBot {
 	 */
 	async tryStep(): Promise<boolean> {
 		this.routeCache.clear();
+		this.localFrom = undefined;
 		if (this.mode === "starter") return this.starterStep();
 		const loc = this.account.location;
 		if (loc?.system_id && !this.memory.system(loc.system_id))
 			await chartCurrentSystem(this.account, this.memory);
 
-		if (!(await this.dockHere())) {
+		if (!(await this.pilot.dockNearest())) {
 			log.warn("no known station to dock at; waiting");
 			await sleep(config.idleWaitMs, this.signal);
 			return true;
 		}
-		await this.service();
+		await this.pilot.repairAndRefuel();
 		await recordMarketPrices(this.account, this.memory).catch(() => {});
-		await this.sellSpare(await this.missions());
+		await this.sellSpare(await this.desk.missions());
 
-		let missions = await this.missions();
-		if (await this.turnIn(missions.active)) missions = await this.missions();
+		const desk = this.desk;
+		let missions = await desk.missions();
+		if (await this.turnIn(missions.active)) missions = await desk.missions();
 		if (await this.dropSeized(missions.active))
-			missions = await this.missions();
-		if (await this.fillSlots(missions)) missions = await this.missions();
-		if (await this.vet(missions.active)) missions = await this.missions();
+			missions = await desk.missions();
+		if (await desk.freeMiningSlots(missions, `${this.mode} jobs`))
+			missions = await desk.missions();
+		if (await this.fillSlots(missions)) missions = await desk.missions();
+		if (await this.vet(missions.active)) missions = await desk.missions();
 		if (this.smuggler) await this.repayFixer();
 		// Goods for deliveries (also ones held over from an earlier run), then
 		// hand in whatever those goods completed.
 		await this.stockUp(missions.active);
 		await this.marketPractice(missions.active);
-		missions = await this.missions();
-		if (await this.turnIn(missions.active)) missions = await this.missions();
+		missions = await desk.missions();
+		if (await this.turnIn(missions.active)) missions = await desk.missions();
 
 		const dest = await this.nextDestination(missions.active);
 		if (dest) {
 			log.info(
-				`heading to ${dest.baseId ? (this.stationOfBase(dest.baseId)?.name ?? dest.baseId) : dest.systemId} (${missions.active.length}/${missions.max_missions} missions)`,
+				`heading to ${this.describe(dest)} (${missions.active.length}/${missions.max_missions} missions)`,
 			);
 			await this.goTo(dest);
 			return true;
@@ -1187,15 +1075,14 @@ export class MissionBot {
 				if (this.isMarketJob(m)) continue;
 				// Abandoning a courier run with its cargo aboard makes the
 				// cargo fixer debt: keep it until it can be delivered.
-				if (this.couriers.has(m.mission_id) || /smuggl/i.test(m.type)) {
+				if (this.couriers.has(m.mission_id) || this.isSmuggling(m)) {
 					log.info(`keeping "${m.title}": no route to its destination yet`);
 					continue;
 				}
 				handled = true;
 				if (await this.turnIn([{ ...m, percent_complete: 100 }])) continue;
-				log.info(`abandoning "${m.title}": no reachable objective`);
-				this.skip.add(m.template_id ?? m.mission_id);
-				await this.s.abandon_mission({ id: m.mission_id }).catch(() => {});
+				this.skip.add(skipKey(m));
+				await desk.abandon(m, "no reachable objective");
 			}
 			if (handled) return true;
 		}
@@ -1246,27 +1133,8 @@ export class MissionBot {
 
 	/** Nearest uncharted, policed system within range of home. */
 	private async unchartedSystem(): Promise<string | undefined> {
-		// Breadth-first over charted connections from home.
-		const dist = new Map([[this.home, 0]]);
-		const queue = [this.home];
-		const found: string[] = [];
-		while (queue.length) {
-			const id = queue.shift() as string;
-			const d = dist.get(id) as number;
-			const sys = this.memory.system(id);
-			if (!sys) {
-				found.push(id);
-				continue;
-			}
-			if (d >= this.range) continue;
-			for (const next of sys.connections) {
-				if (dist.has(next)) continue;
-				dist.set(next, d + 1);
-				queue.push(next);
-			}
-		}
-		for (const id of found) {
-			if (this.skip.has(`system:${id}`)) continue;
+		for (const id of this.memory.distances(this.home, this.range).keys()) {
+			if (this.memory.system(id) || this.skip.has(`system:${id}`)) continue;
 			if (await this.empireOf(id)) return id;
 			this.skip.add(`system:${id}`);
 		}

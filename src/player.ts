@@ -1,7 +1,7 @@
 import { type Account, SpacemoltError } from "@spacemolt/lib";
 import { config } from "./config.ts";
-import { log, sleep } from "./log.ts";
-import type { Profile } from "./players.ts";
+import { errMsg, log, sleep } from "./log.ts";
+import { bootstrapGoal, type Profile } from "./players.ts";
 
 /** Anything that plays one decision at a time. */
 export interface Stepper {
@@ -42,7 +42,7 @@ export class Player {
 	}
 
 	private get goal(): number {
-		return this.profile.bootstrapCredits ?? config.bootstrapCredits;
+		return bootstrapGoal(this.profile);
 	}
 
 	/** Switch phase when credits cross the goal (with hysteresis). */
@@ -76,7 +76,7 @@ export class Player {
 			log.warn("caught in a battle: fleeing");
 			await this.account.commands.spacemolt_battle.stance({ id: "flee" });
 		} catch (err) {
-			log.info(`battle: ${err instanceof Error ? err.message : err}`);
+			log.info(`battle: ${errMsg(err)}`);
 		}
 		await sleep(config.errorBackoffMs, this.signal);
 		await this.account.refresh().catch(() => {});
@@ -110,7 +110,7 @@ export class Player {
 					await sleep(secs * 1000, this.signal);
 					continue;
 				}
-				log.error(`${err instanceof Error ? err.message : err}${code}`);
+				log.error(`${errMsg(err)}${code}`);
 				await sleep(config.errorBackoffMs, this.signal);
 				// The cached state may be stale (e.g. a tow moved the ship
 				// without a push): re-read it so the next step isn't the same mistake.

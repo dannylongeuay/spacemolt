@@ -73,6 +73,13 @@ export const config = {
 	contractTourMs: 30 * 60 * 1000,
 	/** Leave a POI that wasn't where it was charted (it moves) out this long. */
 	poiGoneMs: 60 * 60 * 1000,
+	/**
+	 * Non-miners never fill these many mission slots with mining contracts
+	 * (taken while bootstrapping or mining as fallback work), and their role
+	 * abandons mining contracts to free that many again, so a slot is always
+	 * left for the role's own jobs.
+	 */
+	contractOpenSlots: 2,
 	/** Re-read a station's mission board at most this often. */
 	boardRefreshMs: 10 * 60 * 1000,
 	/**
@@ -169,4 +176,11 @@ export const config = {
 	pirateHpRatio: 1.2,
 	/** Hunter: hunt creatures with up to this multiple of our hull + shields. */
 	creatureHpRatio: 3,
+	/**
+	 * Hunter: buy a weapon or defense module that adds at least this share of
+	 * combat strength (firepower x hull and shields)...
+	 */
+	combatUpgradeMinGain: 0.1,
+	/** ...and commission a hull that adds at least this share. */
+	combatHullMinGain: 0.5,
 };

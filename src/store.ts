@@ -23,8 +23,8 @@ export interface MiningRun {
 	worth: number;
 }
 
-/** Writes the bot makes as it learns; see Memory and Perf. */
-export interface Persistence {
+/** Writes to the shared world knowledge; see World. */
+export interface WorldPersistence {
 	saveSystem(sys: SystemInfo): Promise<void>;
 	savePoiMeta(poi: PoiInfo): Promise<void>;
 	saveDeposits(
@@ -39,6 +39,10 @@ export interface Persistence {
 	): Promise<void>;
 	savePrice(itemId: string, price: number, at: number): Promise<void>;
 	saveEmpire(systemId: string, empire: string): Promise<void>;
+}
+
+/** Writes of one player's own state; see Memory and Perf. */
+export interface PlayerPersistence {
 	saveMiningSpeed(power: number, secsPerUnit: number): Promise<void>;
 	saveRun(run: MiningRun): Promise<void>;
 	saveBoardRead(key: string, at: number): Promise<void>;
@@ -49,28 +53,27 @@ const ms = (d: Date | string | null | undefined) =>
 	d ? new Date(d).getTime() : undefined;
 
 /**
- * Postgres-backed store (Neon). World knowledge is shared by all players;
- * per-player rows are keyed by `player` (the game username).
+ * Postgres-backed store (Neon): one connection pool for the whole process.
+ * World knowledge is shared by all players; per-player rows go through
+ * `forPlayer` and are keyed by `player` (the game username).
  */
-export class Store implements Persistence {
-	private constructor(
-		private readonly sql: SQL,
-		readonly player: string,
-	) {}
+export class Store implements WorldPersistence {
+	private constructor(private readonly sql: SQL) {}
 
 	/**
 	 * Migrate over the direct connection, then open a small pool on the
 	 * pooled one. Prepared statements are off for the transaction-mode pooler.
 	 */
-	static async open(opts: {
-		url: string;
-		directUrl?: string;
-		player: string;
-	}): Promise<Store> {
+	static async open(opts: { url: string; directUrl?: string }): Promise<Store> {
 		const applied = await migrate(opts.directUrl ?? opts.url);
 		if (applied.length) log.info(`applied migrations: ${applied.join(", ")}`);
 		const sql = new SQL(opts.url, { max: 4, prepare: false, idleTimeout: 60 });
-		return new Store(sql, opts.player);
+		return new Store(sql);
+	}
+
+	/** One player's own rows, over the same pool. */
+	forPlayer(player: string): PlayerStore {
+		return new PlayerStore(this.sql, player);
 	}
 
 	async close(): Promise<void> {
@@ -127,37 +130,6 @@ export class Store implements Persistence {
 		};
 	}
 
-	async loadMiningSpeed(): Promise<Map<number, number>> {
-		const rows = await this.sql`
-			SELECT power, secs_per_unit FROM player_mining_speed
-			WHERE player = ${this.player}`;
-		return new Map(
-			rows.map((r: { power: number; secs_per_unit: number }) => [
-				r.power,
-				r.secs_per_unit,
-			]),
-		);
-	}
-
-	/** When this player last read each mission board, by key (see Memory). */
-	async loadBoardReads(): Promise<Map<string, number>> {
-		const rows = await this.sql`
-			SELECT key, read_at FROM player_board_reads WHERE player = ${this.player}`;
-		return new Map(
-			rows.map((r: { key: string; read_at: Date }) => [
-				r.key,
-				ms(r.read_at) ?? 0,
-			]),
-		);
-	}
-
-	async saveBoardRead(key: string, at: number): Promise<void> {
-		await this.sql`
-			INSERT INTO player_board_reads (player, key, read_at)
-			VALUES (${this.player}, ${key}, ${ts(at)})
-			ON CONFLICT (player, key) DO UPDATE SET read_at = EXCLUDED.read_at`;
-	}
-
 	async saveSystem(sys: SystemInfo): Promise<void> {
 		await this.sql`
 			INSERT INTO systems (id, empire, connections, pois, charted_at)
@@ -189,7 +161,7 @@ export class Store implements Persistence {
 			WHERE id = ${poiId} AND (seen_at IS NULL OR seen_at <= ${ts(seenAt)})`;
 	}
 
-	/** Add a run to a belt's ore mix, halving what was there (same rule as Memory). */
+	/** Add a run to a belt's ore mix, halving what was there (same rule as World). */
 	async addYield(
 		poiId: string,
 		filterKey: string,
@@ -221,6 +193,45 @@ export class Store implements Persistence {
 		await this.sql`
 			INSERT INTO empires (system_id, empire) VALUES (${systemId}, ${empire})
 			ON CONFLICT (system_id) DO UPDATE SET empire = EXCLUDED.empire`;
+	}
+}
+
+/** One player's rows (mining speed, runs, board reads), over the shared pool. */
+export class PlayerStore implements PlayerPersistence {
+	constructor(
+		private readonly sql: SQL,
+		readonly player: string,
+	) {}
+
+	async loadMiningSpeed(): Promise<Map<number, number>> {
+		const rows = await this.sql`
+			SELECT power, secs_per_unit FROM player_mining_speed
+			WHERE player = ${this.player}`;
+		return new Map(
+			rows.map((r: { power: number; secs_per_unit: number }) => [
+				r.power,
+				r.secs_per_unit,
+			]),
+		);
+	}
+
+	/** When this player last read each mission board, by key (see Memory). */
+	async loadBoardReads(): Promise<Map<string, number>> {
+		const rows = await this.sql`
+			SELECT key, read_at FROM player_board_reads WHERE player = ${this.player}`;
+		return new Map(
+			rows.map((r: { key: string; read_at: Date }) => [
+				r.key,
+				ms(r.read_at) ?? 0,
+			]),
+		);
+	}
+
+	async saveBoardRead(key: string, at: number): Promise<void> {
+		await this.sql`
+			INSERT INTO player_board_reads (player, key, read_at)
+			VALUES (${this.player}, ${key}, ${ts(at)})
+			ON CONFLICT (player, key) DO UPDATE SET read_at = EXCLUDED.read_at`;
 	}
 
 	async saveMiningSpeed(power: number, secsPerUnit: number): Promise<void> {

@@ -1,7 +1,7 @@
 import type { Account } from "@spacemolt/lib";
 import { config } from "./config.ts";
 import type { Economy } from "./economy.ts";
-import { log } from "./log.ts";
+import { errMsg, log, logChanged } from "./log.ts";
 import type { Memory, PoiInfo } from "./memory.ts";
 import type { Catalog } from "./trade.ts";
 import {
@@ -17,10 +17,10 @@ import {
 /**
  * Hull upgrades by commission.
  *
- * At a station with a shipyard, the bot quotes bare hulls (no default
- * modules) that would carry its current mining laser and cargo expanders and
- * deliver more ore per hour, and commissions the best affordable one. The
- * build runs while it keeps mining. Once built, the ship waits docked at that
+ * At a station with a shipyard, the bot asks its hull plan (what the player
+ * values: mining throughput, combat strength) for the best bare hull (no
+ * default modules) worth commissioning, and commissions it. The build runs
+ * while it keeps working. Once built, the ship waits docked at that
  * station; the bot goes there and moves its modules across:
  *
  *   uninstall modules into cargo -> switch_ship (cargo moves to station
@@ -29,24 +29,29 @@ import {
  * The old ship is left stored at that station.
  */
 
-interface ShipClassStats {
+export interface ShipClassStats {
 	id: string;
 	name: string;
 	tier?: number;
 	faction?: string;
+	piloting_required?: number;
 	cargo_capacity: number;
 	cpu_capacity: number;
 	power_capacity: number;
 	utility_slots: number;
+	weapon_slots?: number;
+	defense_slots?: number;
+	base_hull?: number;
+	base_shield?: number;
 }
 
-interface ModuleCost extends ModuleStats {
+export interface ModuleCost extends ModuleStats {
 	base_value?: number;
 	cpu_usage?: number;
 	power_usage?: number;
 }
 
-/** Piloting level needed per hull tier (tiers 0-1 need none). */
+/** Piloting level needed per hull tier (tiers 0-1 need none), when the class doesn't say. */
 const PILOTING_FOR_TIER: Record<number, number> = {
 	2: 10,
 	3: 20,
@@ -54,18 +59,83 @@ const PILOTING_FOR_TIER: Record<number, number> = {
 	5: 50,
 };
 /** Quote at most this many hull classes per station visit. */
-const MAX_QUOTES = 4;
+export const MAX_QUOTES = 4;
 /** Don't re-quote a station more often than this. */
 const QUOTE_TTL_MS = 60 * 60 * 1000;
 
 /** Rough market price of a module: listings run above catalog value. */
-const estPrice = (m: { base_value?: number }) => 1.5 * (m.base_value ?? 0);
+export const estPrice = (m: { base_value?: number }) =>
+	1.5 * (m.base_value ?? 0);
 
-let lastLogged = "";
-function logChanged(msg: string): void {
-	if (msg === lastLogged) return;
-	lastLogged = msg;
-	log.info(msg);
+/**
+ * Hull classes a player could fly instead of `current`: its empire's or
+ * neutral, within its Piloting skill, with room (slots, CPU, power) for the
+ * modules it would move across.
+ */
+export function hullOptions(
+	account: Account,
+	catalog: Catalog,
+	empire: string,
+	current: ShipClassStats,
+	mods: FittedModule[],
+): ShipClassStats[] {
+	const piloting = account.skills?.piloting?.level ?? 0;
+	const costs = mods.map((m) => stats(catalog, m.type_id) as ModuleCost);
+	const cpu = costs.reduce((n, m) => n + (m?.cpu_usage ?? 0), 0);
+	const power = costs.reduce((n, m) => n + (m?.power_usage ?? 0), 0);
+	const slots = (slot: string) =>
+		costs.filter((m) => (m?.slot ?? "") === slot).length;
+	return (catalog.ships as readonly ShipClassStats[]).filter(
+		(c) =>
+			c.id !== current.id &&
+			(c.piloting_required ?? PILOTING_FOR_TIER[c.tier ?? 0] ?? 0) <=
+				piloting &&
+			(c.faction === undefined || c.faction === empire) &&
+			c.utility_slots >= slots("utility") &&
+			(c.weapon_slots ?? 0) >= slots("weapon") &&
+			(c.defense_slots ?? 0) >= slots("defense") &&
+			c.cpu_capacity >= cpu &&
+			c.power_capacity >= power,
+	);
+}
+
+/** A bare-hull quote: its credits-only price, or why it can't be had. */
+export async function quoteHull(
+	account: Account,
+	classId: string,
+): Promise<{ price: number } | { refused: string }> {
+	const q = (
+		await account.commands.spacemolt_ship
+			.commission_quote({ id: classId, bare_hull: true })
+			.catch(() => undefined)
+	)?.structuredContent;
+	if (!q?.can_commission || !q.credits_only_available)
+		return {
+			refused: q?.blockers?.join("; ") || q?.message || "no quote",
+		};
+	return { price: q.credits_only_total };
+}
+
+/** What a player wants from a hull. */
+export interface HullPlan {
+	/** Topic for status lines ("hull", "combat hull"). */
+	readonly name: string;
+	/** Fitted modules worth moving to a new hull. */
+	transferable(): FittedModule[];
+	/** Install order on the new hull: higher first. */
+	installFirst(m: FittedModule): number;
+	/**
+	 * How much better a class is (higher = better): a finished ship in the
+	 * fleet is flown only if it beats the current class.
+	 */
+	rank(cls: ShipClassStats): number;
+	/**
+	 * The class to commission at the docked station, quoted and affordable,
+	 * with a summary for the log; undefined (after logging why) if none.
+	 */
+	choose(
+		current: ShipClassStats,
+	): Promise<{ id: string; summary: string } | undefined>;
 }
 
 export class Shipyard {
@@ -76,11 +146,7 @@ export class Shipyard {
 		private readonly account: Account,
 		private readonly catalog: Catalog,
 		private readonly memory: Memory,
-		private readonly economy: Economy,
-		/** Hull classes of this empire (or neutral) only. */
-		private readonly empire: string,
-		/** Credits never spent on hulls. */
-		private readonly reserve: () => number = () => config.creditReserve,
+		private readonly plan: HullPlan,
 	) {}
 
 	private get cmd() {
@@ -91,14 +157,6 @@ export class Shipyard {
 		return id
 			? (this.catalog.ship(id) as ShipClassStats | undefined)
 			: undefined;
-	}
-
-	/** Fitted modules worth moving to a new hull: lasers, expanders, ore filters. */
-	private transferable(): FittedModule[] {
-		return fitted(this.account).filter((m) => {
-			const st = stats(this.catalog, m.type_id);
-			return usable(st) || isOreFilter(st);
-		});
 	}
 
 	/**
@@ -116,36 +174,31 @@ export class Shipyard {
 					.catch(() => undefined)
 			)?.structuredContent?.commissions ?? [];
 
-		// Ready = a stored ship in our fleet with a bigger hull than the one we
-		// fly. The fleet is the source of truth: a delivered commission drops
-		// off commission_status, so looking only there missed a finished
-		// Dividend and commissioned a second one. (Only bigger hulls, so an
-		// older ship left stored after a later upgrade isn't swapped back to.)
+		// Ready = a stored ship in our fleet that beats the one we fly. The
+		// fleet is the source of truth: a delivered commission drops off
+		// commission_status, so looking only there missed a finished hull and
+		// commissioned a second one. (Only better hulls, so an older ship
+		// left stored after a later upgrade isn't swapped back to.)
 		const fleet =
 			(await this.cmd.spacemolt_ship.list_ships().catch(() => undefined))
 				?.structuredContent?.ships ?? [];
-		const currentCargo =
-			this.shipClass(this.account.ship?.class_id)?.cargo_capacity ?? 0;
+		const rank = (classId: string | undefined) => {
+			const c = this.shipClass(classId);
+			return c ? this.plan.rank(c) : 0;
+		};
+		const currentRank = rank(this.account.ship?.class_id);
 		const ready = fleet
 			.filter(
 				(s) =>
-					!s.is_active &&
-					s.location_base_id &&
-					(this.shipClass(s.class_id)?.cargo_capacity ?? 0) > currentCargo,
+					!s.is_active && s.location_base_id && rank(s.class_id) > currentRank,
 			)
-			.sort(
-				(a, b) =>
-					(this.shipClass(b.class_id)?.cargo_capacity ?? 0) -
-					(this.shipClass(a.class_id)?.cargo_capacity ?? 0),
-			)[0];
+			.sort((a, b) => rank(b.class_id) - rank(a.class_id))[0];
 		if (ready?.location_base_id) {
 			if (ready.location_base_id === here) {
 				await this.swapTo(ready.ship_id, ready.class_id);
 				return;
 			}
-			const poi = this.memory
-				.pois()
-				.find((p) => p.baseId === ready.location_base_id);
+			const poi = this.memory.stationOfBase(ready.location_base_id);
 			if (poi) {
 				log.info(
 					`stored ${ready.class_id} is ready at ${poi.name}; going there`,
@@ -153,6 +206,7 @@ export class Shipyard {
 				return poi;
 			}
 			logChanged(
+				this.plan.name,
 				`stored ${ready.class_id} is ready at ${ready.location_base_id}, which isn't charted yet`,
 			);
 			return;
@@ -165,6 +219,7 @@ export class Shipyard {
 		);
 		if (pending) {
 			logChanged(
+				this.plan.name,
 				`commission ${pending.ship_class_id} at ${pending.base_name ?? pending.base_id}: ${pending.status}${pending.ticks_remaining !== undefined ? `, ${pending.ticks_remaining} ticks left` : ""}`,
 			);
 			return;
@@ -173,26 +228,119 @@ export class Shipyard {
 		await this.maybeCommission(here);
 	}
 
-	/** Quote better hulls at this station and commission the best affordable one. */
+	/** Ask the plan for a better hull here and commission it. */
 	private async maybeCommission(here: string): Promise<void> {
 		const last = this.quotedAt.get(here);
 		if (last && Date.now() - last < QUOTE_TTL_MS) return;
 		this.quotedAt.set(here, Date.now());
 
-		const ship = this.account.ship;
-		const current = this.shipClass(ship?.class_id);
-		if (!ship || !current) return;
-
-		const mods = this.transferable().map(
-			(m) => stats(this.catalog, m.type_id) as ModuleCost,
+		const current = this.shipClass(this.account.ship?.class_id);
+		if (!current) return;
+		const pick = await this.plan.choose(current);
+		if (!pick) return;
+		const res = await this.cmd.spacemolt_ship.commission_ship({
+			id: pick.id,
+			bare_hull: true,
+		});
+		log.info(
+			`commissioned ${pick.id} (${pick.summary}) for ${res.delta?.details?.credits_paid ?? "?"}cr, status ${res.delta?.details?.status ?? "?"}`,
 		);
+	}
+
+	/** Move this ship's modules onto the built ship and fly it. Must be docked there. */
+	private async swapTo(shipId: string, classId: string): Promise<void> {
+		const mods = this.plan.transferable();
+		log.info(
+			`switching to commissioned ${classId}, moving ${mods.map((m) => m.type_id).join(", ") || "no modules"}`,
+		);
+		for (const m of mods)
+			await this.cmd.spacemolt.uninstall_mod({ id: m.module_id });
+
+		try {
+			await this.cmd.spacemolt_ship.switch_ship({ id: shipId });
+		} catch (err) {
+			log.error(`switch to ${classId} failed:`, errMsg(err));
+			for (const m of mods)
+				await this.cmd.spacemolt.install_mod({ id: m.type_id }).catch(() => {});
+			return;
+		}
+		await this.cmd.spacemolt.get_ship({}).catch(() => {});
+
+		// switch_ship moved the old ship's cargo (our modules) to station storage.
+		// The plan's essentials first, so the ship works even if the rest won't fit.
+		const order = [...mods].sort(
+			(a, b) => this.plan.installFirst(b) - this.plan.installFirst(a),
+		);
+		for (const m of order) {
+			try {
+				const inCargo = (this.account.cargo ?? []).some(
+					(c) => c.item_id === m.type_id && c.quantity > 0,
+				);
+				if (!inCargo)
+					await this.cmd.spacemolt_storage.withdraw({
+						item_id: m.type_id,
+						quantity: 1,
+					});
+				await this.cmd.spacemolt.install_mod({ id: m.type_id });
+				log.info(`installed ${m.type_id} on ${classId}`);
+			} catch (err) {
+				log.error(`moving ${m.type_id} to ${classId} failed:`, errMsg(err));
+			}
+		}
+		const s = this.account.ship;
+		log.info(
+			`now flying ${s?.class_name ?? classId}: cargo ${s?.cargo_capacity}, hull ${s?.max_hull}, shield ${s?.max_shield}`,
+		);
+	}
+}
+
+/**
+ * A miner's hull plan: bare hulls that would carry its mining lasers, cargo
+ * expanders and ore filters (plus the strongest affordable lasers in spare
+ * slots) and deliver more ore per hour, ranked by extra credits per hour per
+ * credit, paying back within `maxPaybackHours`.
+ */
+export class MiningHulls implements HullPlan {
+	readonly name = "hull";
+
+	constructor(
+		private readonly account: Account,
+		private readonly catalog: Catalog,
+		private readonly economy: Economy,
+		/** Hull classes of this empire (or neutral) only. */
+		private readonly empire: string,
+		/** Credits never spent on hulls. */
+		private readonly reserve: () => number = () => config.creditReserve,
+	) {}
+
+	transferable(): FittedModule[] {
+		return fitted(this.account).filter((m) => {
+			const st = stats(this.catalog, m.type_id);
+			return usable(st) || isOreFilter(st);
+		});
+	}
+
+	installFirst(m: FittedModule): number {
+		return stats(this.catalog, m.type_id)?.mining_power ?? 0;
+	}
+
+	rank(cls: ShipClassStats): number {
+		return cls.cargo_capacity;
+	}
+
+	async choose(
+		current: ShipClassStats,
+	): Promise<{ id: string; summary: string } | undefined> {
+		const ship = this.account.ship;
+		if (!ship) return;
+		const moved = this.transferable();
+		const mods = moved.map((m) => stats(this.catalog, m.type_id) as ModuleCost);
 		const cpu = mods.reduce((n, m) => n + (m.cpu_usage ?? 0), 0);
 		const power = mods.reduce((n, m) => n + (m.power_usage ?? 0), 0);
 		const bonus = mods.reduce((n, m) => n + (m.cargo_bonus ?? 0), 0);
 		// Empire and skill cargo bonuses, as a factor over the raw class figure.
 		const cargoFactor = ship.cargo_capacity / (current.cargo_capacity + bonus);
 		const mining = miningPower(this.account, this.catalog);
-		const piloting = this.account.skills?.piloting?.level ?? 0;
 		const credits = this.account.credits ?? 0;
 
 		// What a hull can carry: our modules, plus the strongest affordable
@@ -234,16 +382,13 @@ export class Shipyard {
 		const base = cph(potential(current));
 		if (base <= 0) return;
 
-		const options = (this.catalog.ships as readonly ShipClassStats[])
-			.filter(
-				(c) =>
-					c.id !== current.id &&
-					(PILOTING_FOR_TIER[c.tier ?? 0] ?? 0) <= piloting &&
-					(c.faction === undefined || c.faction === this.empire) &&
-					c.utility_slots >= mods.length &&
-					c.cpu_capacity >= cpu &&
-					c.power_capacity >= power,
-			)
+		const options = hullOptions(
+			this.account,
+			this.catalog,
+			this.empire,
+			current,
+			moved,
+		)
 			.map((c) => {
 				const pot = potential(c);
 				const extra = cph(pot) - base;
@@ -254,42 +399,26 @@ export class Shipyard {
 			.slice(0, MAX_QUOTES);
 		if (!options.length) {
 			logChanged(
-				`no hull adds ${Math.round(config.hullMinGain * 100)}% earnings (piloting ${piloting})`,
+				this.name,
+				`no hull adds ${Math.round(config.hullMinGain * 100)}% earnings (piloting ${this.account.skills?.piloting?.level ?? 0})`,
 			);
 			return;
 		}
 
-		let best:
-			| {
-					id: string;
-					gain: number;
-					extra: number;
-					cargo: number;
-					power: number;
-					price: number;
-					cost: number;
-			  }
-			| undefined;
+		let best: { o: (typeof options)[number]; cost: number } | undefined;
 		const refused: string[] = [];
 		for (const o of options) {
-			const q = (
-				await this.cmd.spacemolt_ship
-					.commission_quote({ id: o.cls.id, bare_hull: true })
-					.catch(() => undefined)
-			)?.structuredContent;
-			if (!q?.can_commission || !q.credits_only_available) {
-				refused.push(
-					`${o.cls.id}: ${q?.blockers?.join("; ") || q?.message || "no quote"}`,
-				);
+			const q = await quoteHull(this.account, o.cls.id);
+			if ("refused" in q) {
+				refused.push(`${o.cls.id}: ${q.refused}`);
 				continue;
 			}
-			const price = q.credits_only_total;
-			if (credits - price < this.reserve()) {
-				refused.push(`${o.cls.id}: costs ${price}cr`);
+			if (credits - q.price < this.reserve()) {
+				refused.push(`${o.cls.id}: costs ${q.price}cr`);
 				continue;
 			}
 			// Counting the lasers still to buy, it must pay back in time.
-			const cost = price + o.extraCost;
+			const cost = q.price + o.extraCost;
 			if (cost > o.extra * config.maxPaybackHours) {
 				refused.push(
 					`${o.cls.id}: ${cost}cr for +${Math.round(o.extra)}cr/h doesn't pay back in ${config.maxPaybackHours}h`,
@@ -297,82 +426,17 @@ export class Shipyard {
 				continue;
 			}
 			// Rank by extra credits per hour per credit.
-			if (!best || o.extra / cost > best.extra / best.cost)
-				best = {
-					id: o.cls.id,
-					gain: o.gain,
-					extra: o.extra,
-					cargo: o.cargo,
-					power: o.power,
-					price,
-					cost,
-				};
+			if (!best || o.extra / cost > best.o.extra / best.cost)
+				best = { o, cost };
 		}
 		if (!best) {
 			log.info(`no hull commission here: ${refused.join(" | ")}`);
 			return;
 		}
-
-		const res = await this.cmd.spacemolt_ship.commission_ship({
-			id: best.id,
-			bare_hull: true,
-		});
-		log.info(
-			`commissioned ${best.id} (cargo ~${best.cargo}, mining power up to ${best.power}, +${Math.round(best.extra)}cr/h, +${Math.round(best.gain * 100)}%) for ${res.delta?.details?.credits_paid ?? best.price}cr, status ${res.delta?.details?.status ?? "?"}`,
-		);
-	}
-
-	/** Move this ship's modules onto the built ship and fly it. Must be docked there. */
-	private async swapTo(shipId: string, classId: string): Promise<void> {
-		const mods = this.transferable();
-		log.info(
-			`switching to commissioned ${classId}, moving ${mods.map((m) => m.type_id).join(", ") || "no modules"}`,
-		);
-		for (const m of mods)
-			await this.cmd.spacemolt.uninstall_mod({ id: m.module_id });
-
-		try {
-			await this.cmd.spacemolt_ship.switch_ship({ id: shipId });
-		} catch (err) {
-			log.error(
-				`switch to ${classId} failed:`,
-				err instanceof Error ? err.message : err,
-			);
-			for (const m of mods)
-				await this.cmd.spacemolt.install_mod({ id: m.type_id }).catch(() => {});
-			return;
-		}
-		await this.cmd.spacemolt.get_ship({}).catch(() => {});
-
-		// switch_ship moved the old ship's cargo (our modules) to station storage.
-		// Lasers first, so the ship can mine even if an expander won't fit.
-		const order = [...mods].sort(
-			(a, b) =>
-				(stats(this.catalog, b.type_id)?.mining_power ?? 0) -
-				(stats(this.catalog, a.type_id)?.mining_power ?? 0),
-		);
-		for (const m of order) {
-			try {
-				const inCargo = (this.account.cargo ?? []).some(
-					(c) => c.item_id === m.type_id && c.quantity > 0,
-				);
-				if (!inCargo)
-					await this.cmd.spacemolt_storage.withdraw({
-						item_id: m.type_id,
-						quantity: 1,
-					});
-				await this.cmd.spacemolt.install_mod({ id: m.type_id });
-				log.info(`installed ${m.type_id} on ${classId}`);
-			} catch (err) {
-				log.error(
-					`moving ${m.type_id} to ${classId} failed:`,
-					err instanceof Error ? err.message : err,
-				);
-			}
-		}
-		const s = this.account.ship;
-		log.info(
-			`now flying ${s?.class_name ?? classId}: cargo ${s?.cargo_capacity}, mining power ${miningPower(this.account, this.catalog)}`,
-		);
+		const { o } = best;
+		return {
+			id: o.cls.id,
+			summary: `cargo ~${o.cargo}, mining power up to ${o.power}, +${Math.round(o.extra)}cr/h, +${Math.round(o.gain * 100)}%`,
+		};
 	}
 }

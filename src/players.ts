@@ -1,3 +1,5 @@
+import { config } from "./config.ts";
+
 /**
  * Who plays what. Every account the Clerk key owns is run by the bot for its
  * role; an account without a profile here is skipped.
@@ -75,3 +77,7 @@ export const players: Record<string, Profile> = {
 		maxPirateTier: 1,
 	},
 };
+
+/** Credits a player bootstraps to before turning to its role. */
+export const bootstrapGoal = (p: Profile): number =>
+	p.bootstrapCredits ?? config.bootstrapCredits;

@@ -20,11 +20,37 @@ export const log = {
 	error: (...args: unknown[]) => console.error(...tag(), "ERROR", ...args),
 };
 
-export const sleep = (ms: number, signal?: AbortSignal) =>
+/** Last status line logged per player and topic (see `logChanged`). */
+const lastLogged = new Map<string, string>();
+
+/**
+ * Log a status line only when it changed since this player last logged one
+ * on `topic`, so repeats don't spam every dock (and one player's line never
+ * hides another's).
+ */
+export function logChanged(topic: string, msg: string): void {
+	const key = `${context.getStore() ?? ""}:${topic}`;
+	if (lastLogged.get(key) === msg) return;
+	lastLogged.set(key, msg);
+	log.info(msg);
+}
+
+/** A thrown value's message. */
+export const errMsg = (err: unknown): string =>
+	err instanceof Error ? err.message : String(err);
+
+/** Aborted on Ctrl+C / SIGTERM: every wait ends early (see index.ts). */
+export const shutdown = new AbortController();
+
+/** Wait `ms`, or less if `signal` (by default the shutdown) aborts first. */
+export const sleep = (ms: number, signal: AbortSignal = shutdown.signal) =>
 	new Promise<void>((resolve) => {
-		const t = setTimeout(resolve, ms);
-		signal?.addEventListener("abort", () => {
+		if (signal.aborted) return resolve();
+		const done = () => {
 			clearTimeout(t);
+			signal.removeEventListener("abort", done);
 			resolve();
-		});
+		};
+		const t = setTimeout(done, ms);
+		signal.addEventListener("abort", done, { once: true });
 	});

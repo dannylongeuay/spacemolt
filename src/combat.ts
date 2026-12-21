@@ -1,45 +1,38 @@
 import type { Account } from "@spacemolt/lib";
+import { Armory, CombatHulls, firepower } from "./arms.ts";
 import { config } from "./config.ts";
-import { log, sleep } from "./log.ts";
+import {
+	type Active,
+	type Commands,
+	freeSlots,
+	isDone,
+	type MissionDesk,
+	type Missions,
+	type Objective,
+	type Offer,
+	skipKey,
+	Tally,
+} from "./desk.ts";
+import { Shipyard } from "./hull.ts";
+import { errMsg, log, sleep } from "./log.ts";
 import type { Memory, PoiInfo } from "./memory.ts";
 import { chartCurrentSystem, dockAt, goToPoi, goToSystem } from "./nav.ts";
-import type { Profile } from "./players.ts";
+import type { Pilot } from "./pilot.ts";
+import { bootstrapGoal, type Profile } from "./players.ts";
 import { Reach } from "./reach.ts";
 import { type Catalog, recordMarketPrices, sellCargo } from "./trade.ts";
-import { fitted } from "./upgrade.ts";
 
-type Commands = Account["commands"]["spacemolt"];
-type Offer = NonNullable<
-	Awaited<ReturnType<Commands["get_missions"]>>["structuredContent"]
->["missions"][number];
 type Nearby = NonNullable<
 	Awaited<ReturnType<Commands["get_nearby"]>>["structuredContent"]
 >;
 type Pirate = Nearby["pirates"][number];
 type Creature = Nearby["creatures"][number];
 
-/** A combat objective: kill creatures of a species, or pirates of a tier. */
-interface Objective {
-	type: string;
-	description?: string;
-	completed?: boolean;
-	current?: number;
-	required?: number;
-	quantity?: number;
-	pirate_tier?: string;
-	system_id?: string;
-	target_base?: string;
-	target_base_id?: string;
-	target_player?: string;
-}
-interface Active {
-	mission_id: string;
-	template_id?: string;
-	title: string;
-	type: string;
-	percent_complete: number;
-	objectives?: Objective[];
-}
+/** The parts of an objective (offered or accepted) the hunter reads. */
+type CombatObjective = Pick<
+	Objective,
+	"type" | "description" | "pirate_tier" | "target_player"
+> & { completed?: boolean };
 
 const CREATURE_OBJECTIVE = /creature|hunt/i;
 const PIRATE_OBJECTIVE = /pirate/i;
@@ -76,13 +69,17 @@ type Quarry =
  * when the hull gets low. Afterwards it loots its kills' wrecks.
  */
 export class CombatBot {
+	private readonly account: Account;
+	private readonly profile: Profile;
+	private readonly memory: Memory;
+	private readonly catalog: Catalog;
+	private readonly desk: MissionDesk;
+	private readonly signal: AbortSignal;
 	private readonly home: string;
 	/** When each POI was last checked for quarry. */
 	private readonly checkedAt = new Map<string, number>();
 	/** When each station's board was last read, by base id. */
 	private readonly boardReadAt = new Map<string, number>();
-	/** Base each mission was accepted at, by mission id (this run). */
-	private readonly acceptedAt = new Map<string, string>();
 	/** Missions (template or mission ids) given up on. */
 	private readonly skip = new Set<string>();
 	/** Belts where hunt-mission creatures were seen, with when. */
@@ -90,21 +87,37 @@ export class CombatBot {
 	/** Species that outran it, until when they are left alone. */
 	private readonly elusive = new Map<string, number>();
 	private homeSet = false;
+	/** Weapon and defense upgrades. */
+	private readonly armory: Armory;
+	/** Combat hull commissions and swaps. */
+	private readonly shipyard: Shipyard;
 	/** Range beyond the profile's, grown while there is nothing to hunt. */
 	private readonly reach = new Reach("quarry", config.reachMaxLevelOther);
 
-	constructor(
-		private readonly account: Account,
-		private readonly profile: Profile,
-		private readonly memory: Memory,
-		private readonly catalog: Catalog,
-		private readonly signal: AbortSignal,
-	) {
-		this.home = profile.homeSystem ?? account.location?.system_id ?? "unknown";
+	constructor(private readonly pilot: Pilot) {
+		this.account = pilot.account;
+		this.profile = pilot.profile;
+		this.memory = pilot.memory;
+		this.catalog = pilot.catalog;
+		this.desk = pilot.desk;
+		this.signal = pilot.signal;
+		this.home = pilot.home;
+		this.armory = new Armory(this.account, this.catalog);
+		this.shipyard = new Shipyard(
+			this.account,
+			this.catalog,
+			this.memory,
+			new CombatHulls(
+				this.account,
+				this.catalog,
+				this.profile.empire,
+				() => this.upgradeReserve,
+			),
+		);
 	}
 
 	private get s(): Commands {
-		return this.account.commands.spacemolt;
+		return this.pilot.s;
 	}
 
 	private get battle() {
@@ -112,11 +125,11 @@ export class CombatBot {
 	}
 
 	private get here(): string | undefined {
-		return this.account.location?.system_id ?? undefined;
+		return this.pilot.here;
 	}
 
 	private get dockedBase(): string | undefined {
-		return this.account.location?.docked_at ?? undefined;
+		return this.pilot.dockedBase;
 	}
 
 	private get maxTier(): number {
@@ -133,12 +146,6 @@ export class CombatBot {
 		return s?.cargo_capacity ? s.cargo_used / s.cargo_capacity : 0;
 	}
 
-	private inCargo(itemId: string): number {
-		return (this.account.cargo ?? [])
-			.filter((c) => c.item_id === itemId)
-			.reduce((n, c) => n + c.quantity, 0);
-	}
-
 	/** Hull plus shields: what it takes to destroy this ship. */
 	private ourHp(): number {
 		const s = this.account.ship;
@@ -147,25 +154,10 @@ export class CombatBot {
 
 	/** Weapon damage per tick of the current fit. */
 	private firepower(): number {
-		let dps = 0;
-		for (const m of fitted(this.account)) {
-			const st = this.catalog.item(m.type_id) as
-				| { type?: string; damage?: number; cooldown?: number }
-				| undefined;
-			if (st?.type === "weapon" && st.damage)
-				dps += st.damage / Math.max(1, st.cooldown ?? 1);
-		}
-		return dps;
+		return firepower(this.account, this.catalog);
 	}
 
-	private async missions(): Promise<Active[]> {
-		const sc = (await this.s.get_active_missions()).structuredContent as
-			| { missions?: { active?: Active[] } }
-			| undefined;
-		return sc?.missions?.active ?? [];
-	}
-
-	private isCombatJob(m: { objectives?: Objective[] }): boolean {
+	private isCombatJob(m: { objectives?: CombatObjective[] }): boolean {
 		const objs = m.objectives ?? [];
 		return (
 			objs.length > 0 &&
@@ -185,19 +177,6 @@ export class CombatBot {
 
 	// ---- docked: service, missions, fitting ----------------------------
 
-	/** Repair and refuel. Assumes docked. */
-	private async service(): Promise<void> {
-		const ship = this.account.ship;
-		if (ship && ship.hull < ship.max_hull * config.repairBelow) {
-			const r = await this.s.repair({}).catch(() => undefined);
-			if (r) log.info(`repaired hull (${r.delta?.details?.cost ?? "?"}cr)`);
-		}
-		if (ship && ship.fuel < ship.max_fuel * config.refuelBelow) {
-			const r = await this.s.refuel({}).catch(() => undefined);
-			if (r) log.info(`refuelled (${r.delta?.details?.cost ?? "?"}cr)`);
-		}
-	}
-
 	/** Respawn at the home station if the ship is lost. */
 	private async setHome(): Promise<void> {
 		if (this.homeSet || !this.dockedBase || this.here !== this.home) return;
@@ -205,66 +184,32 @@ export class CombatBot {
 		await this.account.commands.spacemolt_salvage
 			.set_home({ id: this.dockedBase })
 			.then(() => log.info(`home base set to ${this.dockedBase}`))
-			.catch((err) =>
-				log.info(`set home: ${err instanceof Error ? err.message : err}`),
-			);
+			.catch((err) => log.info(`set home: ${errMsg(err)}`));
 	}
 
 	private async turnIn(active: Active[]): Promise<number> {
 		let done = 0;
 		for (const m of active) {
-			const ready =
-				m.percent_complete >= 100 ||
-				(m.objectives ?? []).every((o) => o.completed);
-			if (!ready) continue;
-			try {
-				const r = (await this.s.complete_mission({ id: m.mission_id })).delta
-					?.details;
-				done++;
-				const xp = Object.entries(r?.skill_xp_gained ?? {})
-					.map(([k, v]) => `${v} ${k}`)
-					.join(", ");
-				log.info(
-					`completed "${m.title}": +${r?.credits_earned ?? 0}cr${xp ? `, xp ${xp}` : ""} (credits ${this.account.credits})`,
-				);
-				if (r?.chain_next) await this.accept(r.chain_next, "next in chain");
-			} catch (err) {
-				log.info(
-					`"${m.title}" not handed in here: ${err instanceof Error ? err.message : err}`,
-				);
-			}
+			if (!isDone(m)) continue;
+			const r = await this.desk.complete(m);
+			if (!r) continue;
+			done++;
+			if (r.chain_next) await this.accept(r.chain_next, "next in chain");
 		}
 		return done;
 	}
 
-	/** Accept by template id, or by mission id for one-off offers (`instance`). */
-	private async accept(
-		id: string,
-		why: string,
-		instance = false,
-	): Promise<boolean> {
-		try {
-			const r = (
-				await this.s.accept_mission(instance ? { id } : { template_id: id })
-			).delta?.details;
-			log.info(`accepted "${r?.title ?? id}" (${why})`);
-			if (r?.mission_id && this.dockedBase)
-				this.acceptedAt.set(r.mission_id, this.dockedBase);
-			return true;
-		} catch (err) {
-			log.info(
-				`could not accept ${id}: ${err instanceof Error ? err.message : err}`,
-			);
-			this.skip.add(id);
-			return false;
-		}
+	private async accept(offer: Offer | string, why: string): Promise<boolean> {
+		const r = await this.desk.accept(offer, why);
+		if ("missionId" in r) return true;
+		this.skip.add(typeof offer === "string" ? offer : skipKey(offer));
+		return false;
 	}
 
 	/** Why a board offer is not taken, or undefined to take it. */
 	private rejectReason(offer: Offer): string | undefined {
-		if (this.skip.has(offer.template_id ?? offer.mission_id))
-			return "given up before";
-		const objs = (offer.objectives ?? []) as Objective[];
+		if (this.skip.has(skipKey(offer))) return "given up before";
+		const objs = (offer.objectives ?? []) as CombatObjective[];
 		if (!this.isCombatJob({ objectives: objs })) return "not a hunt or bounty";
 		if (offer.community) return "community";
 		if (offer.required_modules?.length)
@@ -284,88 +229,52 @@ export class CombatBot {
 	}
 
 	/** Read the board here and fill free slots with hunts and bounties. */
-	private async fillSlots(active: Active[]): Promise<number> {
+	private async fillSlots(missions: Missions): Promise<number> {
 		const baseId = this.dockedBase;
 		if (!baseId) return 0;
-		const sc = (await this.s.get_active_missions()).structuredContent as
-			| { missions?: { max_missions?: number } }
-			| undefined;
-		const free = (sc?.missions?.max_missions ?? 5) - active.length;
-		if (free <= 0) return 0;
+		const free = freeSlots(missions);
 		if (
 			Date.now() - (this.boardReadAt.get(baseId) ?? 0) <
 			config.boardRefreshMs
 		)
 			return 0;
+		// Counts as read even with no free slot, so `boardStale` doesn't keep
+		// calling it back to dock.
 		this.boardReadAt.set(baseId, Date.now());
-		let offers: Offer[];
-		try {
-			offers = (await this.s.get_missions()).structuredContent?.missions ?? [];
-		} catch (err) {
-			log.info(`no mission board: ${err instanceof Error ? err.message : err}`);
-			return 0;
-		}
+		if (free <= 0) return 0;
+		const board = await this.desk.readBoard();
+		if (!board) return 0;
 		const doable: Offer[] = [];
-		const skipped = new Map<string, number>();
-		for (const offer of offers) {
+		const skipped = new Tally();
+		for (const offer of board.offers) {
 			const why = this.rejectReason(offer);
-			if (!why) {
-				doable.push(offer);
-				continue;
-			}
-			const key = why.replace(/\d+/g, "N");
-			skipped.set(key, (skipped.get(key) ?? 0) + 1);
+			if (why) skipped.add(why);
+			else doable.push(offer);
 		}
 		doable.sort((a, b) => b.rewards.credits - a.rewards.credits);
-		const reasons = [...skipped]
-			.sort((a, b) => b[1] - a[1])
-			.map(([why, n]) => `${n} ${why}`)
-			.join("; ");
-		log.info(
-			`board: ${offers.length} missions, ${doable.length} hunts/bounties doable, ${free} slot(s) free${reasons ? ` (skipped: ${reasons})` : ""}`,
+		this.desk.logBoard(
+			"hunts/bounties",
+			board.offers.length,
+			doable.length,
+			free,
+			skipped,
 		);
 		let taken = 0;
 		for (const offer of doable) {
 			if (taken >= free) break;
 			if (
-				await this.accept(
-					offer.template_id ?? offer.mission_id,
-					`${offer.rewards.credits}cr, ${offer.title}`,
-					!offer.template_id,
-				)
+				await this.accept(offer, `${offer.rewards.credits}cr, ${offer.title}`)
 			)
 				taken++;
 		}
 		return taken;
 	}
 
-	/**
-	 * Fit what the starter hull lacks for fighting, sold here and affordable
-	 * above the reserve: a shield booster in a free defense slot, then repair
-	 * kits up to `combatRepairKits`.
-	 */
-	private async fitOut(): Promise<void> {
-		const ship = this.account.ship;
-		if (!ship) return;
+	/** Keep `combatRepairKits` repair kits aboard, when affordable above the reserve. */
+	private async buyKits(): Promise<void> {
 		const market = this.account.commands.spacemolt_market;
 		const reserve = config.creditReserve;
-		const defense = fitted(this.account).filter((m) => m.slot === "defense");
-		if (defense.length < ship.defense_slots) {
-			const price = await this.ask("shield_booster_i");
-			if (price && (this.account.credits ?? 0) - price >= reserve) {
-				try {
-					await this.s.buy({ id: "shield_booster_i", quantity: 1 });
-					await this.s.install_mod({ id: "shield_booster_i" });
-					log.info(`fitted a Shield Booster I (${price}cr)`);
-					await this.s.get_ship({}).catch(() => {});
-				} catch (err) {
-					log.info(
-						`shield booster: ${err instanceof Error ? err.message : err}`,
-					);
-				}
-			}
-		}
-		const kits = config.combatRepairKits - this.inCargo("repair_kit");
+		const kits = config.combatRepairKits - this.pilot.inCargo("repair_kit");
 		if (kits <= 0) return;
 		const est = (
 			await market
@@ -383,43 +292,72 @@ export class CombatBot {
 			.then(() =>
 				log.info(`bought ${kits} repair kit(s) (${est.total_cost}cr)`),
 			)
-			.catch((err) =>
-				log.info(`repair kits: ${err instanceof Error ? err.message : err}`),
-			);
-	}
-
-	/** Lowest ask for an item at the docked station, if it is sold here. */
-	private async ask(itemId: string): Promise<number | undefined> {
-		const items =
-			(
-				await this.account.commands.spacemolt_market
-					.view_market({ item_id: itemId })
-					.catch(() => undefined)
-			)?.structuredContent?.items ?? [];
-		const i = items.find((x) => x.item_id === itemId);
-		return i && i.best_sell > 0 && i.sell_quantity > 0
-			? i.best_sell
-			: undefined;
+			.catch((err) => log.info(`repair kits: ${errMsg(err)}`));
 	}
 
 	/** Everything done at a station between hunts. */
 	private async docked(): Promise<void> {
 		await this.setHome();
-		await this.service();
+		await this.pilot.repairAndRefuel();
 		await recordMarketPrices(this.account, this.memory).catch(() => {});
 		await sellCargo(
 			this.account,
 			this.memory,
 			this.catalog,
 			new Set(["repair_kit"]),
-		).catch((err) =>
-			log.info(`selling loot: ${err instanceof Error ? err.message : err}`),
+		).catch((err) => log.info(`selling loot: ${errMsg(err)}`));
+		let missions = await this.desk.missions();
+		if (await this.turnIn(missions.active))
+			missions = await this.desk.missions();
+		if (await this.dropLeviathans(missions.active))
+			missions = await this.desk.missions();
+		if (await this.desk.freeMiningSlots(missions, "hunts"))
+			missions = await this.desk.missions();
+		await this.fillSlots(missions);
+		await this.refit();
+		await this.buyKits();
+	}
+
+	/**
+	 * Credits never spent on weapons, defenses or hulls: the base reserve,
+	 * plus enough that the purchase doesn't send it back to bootstrapping.
+	 */
+	private get upgradeReserve(): number {
+		return (
+			config.creditReserve +
+			Math.ceil(bootstrapGoal(this.profile) * config.rebootstrapBelow)
 		);
-		let active = await this.missions();
-		if (await this.turnIn(active)) active = await this.missions();
-		if (await this.dropLeviathans(active)) active = await this.missions();
-		await this.fillSlots(active);
-		await this.fitOut();
+	}
+
+	/**
+	 * A stronger hull (commissioned here, or a finished one to fetch), then
+	 * better weapons and defense modules. Modules it replaced are sold.
+	 */
+	private async refit(): Promise<void> {
+		const pickup = await this.shipyard.service().catch((err) => {
+			log.error("shipyard:", errMsg(err));
+			return undefined;
+		});
+		if (pickup && !this.signal.aborted) {
+			await goToPoi(this.account, this.memory, pickup.id);
+			await dockAt(this.account, this.memory, pickup);
+			await this.shipyard.service().catch((err) => {
+				log.error("shipyard:", errMsg(err));
+			});
+		}
+		const replaced = await this.armory
+			.upgrade(this.upgradeReserve)
+			.catch((err) => {
+				log.error("armory:", errMsg(err));
+				return false;
+			});
+		if (replaced)
+			await sellCargo(
+				this.account,
+				this.memory,
+				this.catalog,
+				new Set(["repair_kit"]),
+			).catch((err) => log.info(`selling replaced modules: ${errMsg(err)}`));
 	}
 
 	/** Abandon bounties on leviathans (taken before it skipped them). */
@@ -427,16 +365,15 @@ export class CombatBot {
 		let dropped = false;
 		for (const m of active) {
 			if (!/leviathan/i.test(m.title)) continue;
-			log.info(`abandoning "${m.title}": it never attacks leviathans`);
 			this.skip.add(m.mission_id);
-			await this.s.abandon_mission({ id: m.mission_id }).catch(() => {});
+			await this.desk.abandon(m, "it never attacks leviathans");
 			dropped = true;
 		}
 		return dropped;
 	}
 
 	/** Should it head for a station before hunting on? */
-	private async needsDock(active: Active[]): Promise<boolean> {
+	private needsDock(active: Active[]): boolean {
 		if (this.hullFraction() < config.combatRepairBelow) return true;
 		const ship = this.account.ship;
 		if (ship && ship.fuel < ship.max_fuel * config.huntRefuelBelow) return true;
@@ -448,7 +385,7 @@ export class CombatBot {
 	}
 
 	private boardStale(): boolean {
-		const station = this.station();
+		const station = this.pilot.nearestStation();
 		return (
 			!!station?.baseId &&
 			Date.now() - (this.boardReadAt.get(station.baseId) ?? 0) >=
@@ -456,53 +393,21 @@ export class CombatBot {
 		);
 	}
 
-	/** The station to return to: here if there is one, else at home. */
-	private station(): PoiInfo | undefined {
-		const here = this.here;
-		return (
-			(here && this.memory.stationsIn(here)[0]) ||
-			this.memory.stationsIn(this.home)[0]
-		);
-	}
-
 	private async dock(active: Active[]): Promise<boolean> {
 		if (this.dockedBase) return true;
-		// Finished jobs go back where they were taken, if known and in range.
+		// Finished jobs go back where they were taken, if known.
 		const done = active.find((m) =>
 			(m.objectives ?? []).every((o) => o.completed),
 		);
-		const issuer = done && this.acceptedAt.get(done.mission_id);
-		const station =
-			(issuer && this.memory.pois().find((p) => p.baseId === issuer)) ||
-			this.station();
-		if (!station) return false;
+		const issuer = done && this.desk.acceptedAt.get(done.mission_id);
+		const station = issuer && this.memory.stationOfBase(issuer);
+		if (!station) return this.pilot.dockNearest();
 		await goToPoi(this.account, this.memory, station.id);
 		await dockAt(this.account, this.memory, station);
 		return true;
 	}
 
 	// ---- hunting grounds -------------------------------------------------
-
-	/**
-	 * Systems within range of home by charted connections, with their jump
-	 * count. Uncharted ones are included (with no POIs known yet).
-	 */
-	private systemsInRange(): Map<string, number> {
-		const dist = new Map([[this.home, 0]]);
-		const queue = [this.home];
-		while (queue.length) {
-			const id = queue.shift() as string;
-			const d = dist.get(id) as number;
-			const sys = this.memory.system(id);
-			if (!sys || d >= this.profile.maxJumps + this.reach.jumps) continue;
-			for (const next of sys.connections) {
-				if (dist.has(next)) continue;
-				dist.set(next, d + 1);
-				queue.push(next);
-			}
-		}
-		return dist;
-	}
 
 	private lawless(systemId: string): boolean {
 		const e =
@@ -521,8 +426,12 @@ export class CombatBot {
 		wantPirates: boolean,
 	): { poi?: PoiInfo; systemId: string } | undefined {
 		const now = Date.now();
+		const range = this.memory.distances(
+			this.home,
+			this.profile.maxJumps + this.reach.jumps,
+		);
 		let best: { poi?: PoiInfo; systemId: string; score: number } | undefined;
-		for (const [systemId, jumps] of this.systemsInRange()) {
+		for (const [systemId, jumps] of range) {
 			const sys = this.memory.system(systemId);
 			const lawless = this.lawless(systemId);
 			// Lawless space only when pirates are wanted.
@@ -604,22 +513,21 @@ export class CombatBot {
 
 		// Wildlife: wild, unrestricted, not already fighting, and not too big.
 		let creature: { c: Creature; score: number } | undefined;
-		const passed = new Map<string, number>();
-		const pass = (why: string) => passed.set(why, (passed.get(why) ?? 0) + 1);
+		const passed = new Tally();
 		for (const c of nearby.creatures) {
 			if (c.branded || c.hunt_restrictions?.length) {
-				pass("protected");
+				passed.add("protected");
 				continue;
 			}
 			if (c.in_combat) {
-				pass("already fighting");
+				passed.add("already fighting");
 				continue;
 			}
 			if (
 				!this.nearlyDead(c) &&
 				(this.elusive.get(norm(c.species)) ?? 0) > Date.now()
 			) {
-				pass("got away before");
+				passed.add("got away before");
 				continue;
 			}
 			if (
@@ -627,7 +535,7 @@ export class CombatBot {
 				/leviathan/i.test(c.species) ||
 				c.max_hull > hp * config.creatureHpRatio
 			) {
-				pass("too big");
+				passed.add("too big");
 				continue;
 			}
 			const wanted = species.some(
@@ -635,7 +543,7 @@ export class CombatBot {
 			);
 			// Without a hunt open, any small game is fair: it drops meat and hide.
 			if (species.length && !wanted && pirateTiers.length === 0) {
-				pass("not hunted");
+				passed.add("not hunted");
 				continue;
 			}
 			const score = (wanted ? -1e6 : 0) + c.hull;
@@ -648,10 +556,8 @@ export class CombatBot {
 				name: creature.c.name,
 				creature: creature.c,
 			};
-		if (passed.size)
-			log.info(
-				`creatures here passed over: ${[...passed].map(([w, n]) => `${n} ${w}`).join(", ")}`,
-			);
+		const why = passed.toString();
+		if (why) log.info(`creatures here passed over: ${why}`);
 		return undefined;
 	}
 
@@ -733,9 +639,7 @@ export class CombatBot {
 			if (quarry.kind === "pirate") await this.s.attack({ id: quarry.id });
 			else await this.s.hunt({ id: quarry.id });
 		} catch (err) {
-			log.info(
-				`could not attack ${quarry.name}: ${err instanceof Error ? err.message : err}`,
-			);
+			log.info(`could not attack ${quarry.name}: ${errMsg(err)}`);
 			if (poiId) this.checkedAt.set(poiId, Date.now());
 			return false;
 		}
@@ -786,6 +690,7 @@ export class CombatBot {
 		let escaped = false;
 		let missing = 0;
 		const started = Date.now();
+		const flee = () => this.battle.stance({ id: "flee" }).catch(() => {});
 		while (!this.signal.aborted) {
 			const st = await this.battleStatus();
 			if (!st) {
@@ -812,7 +717,7 @@ export class CombatBot {
 				!fleeing &&
 				!kitFailed &&
 				hull < config.combatKitBelow &&
-				this.inCargo("repair_kit")
+				this.pilot.inCargo("repair_kit")
 			) {
 				await this.s
 					.use_item({ id: "repair_kit", quantity: 1 })
@@ -823,7 +728,7 @@ export class CombatBot {
 					)
 					.catch((err) => {
 						kitFailed = true;
-						log.info(`repair kit: ${err instanceof Error ? err.message : err}`);
+						log.info(`repair kit: ${errMsg(err)}`);
 					});
 				continue;
 			}
@@ -832,12 +737,12 @@ export class CombatBot {
 				log.warn(
 					`hull at ${Math.round(hull * 100)}%: fleeing${st.combat_state?.can_escape === false ? " (escape blocked!)" : ""}`,
 				);
-				await this.battle.stance({ id: "flee" }).catch(() => {});
+				await flee();
 			}
 			if (!fleeing && Date.now() - started > config.combatMaxMs) {
 				log.warn("battle is taking too long: fleeing");
 				fleeing = true;
-				await this.battle.stance({ id: "flee" }).catch(() => {});
+				await flee();
 			}
 			// Weapons only fire within reach: close in on the target until it is.
 			if (!fleeing && self) {
@@ -856,7 +761,7 @@ export class CombatBot {
 					if (Date.now() - inReachAt > config.combatChaseMs) {
 						log.info(`can't catch ${target.username}: breaking off`);
 						escaped = fleeing = true;
-						await this.battle.stance({ id: "flee" }).catch(() => {});
+						await flee();
 					} else await this.battle.advance().catch(() => {});
 				} else {
 					closing = false;
@@ -930,9 +835,7 @@ export class CombatBot {
 					`looted the wreck of ${w.victim_name} (${cargo.map((c) => `${c.quantity} ${c.item_id}`).join(", ") || "modules"})`,
 				);
 			} catch (err) {
-				log.info(
-					`looting ${w.victim_name}: ${err instanceof Error ? err.message : err}`,
-				);
+				log.info(`looting ${w.victim_name}: ${errMsg(err)}`);
 			}
 		}
 	}
@@ -950,15 +853,15 @@ export class CombatBot {
 		if (loc?.system_id && !this.memory.system(loc.system_id))
 			await chartCurrentSystem(this.account, this.memory);
 
-		let active = await this.missions();
-		if (this.dockedBase || (await this.needsDock(active))) {
+		let active = (await this.desk.missions()).active;
+		if (this.dockedBase || this.needsDock(active)) {
 			if (!(await this.dock(active))) {
 				log.warn("no known station to dock at; waiting");
 				await sleep(config.idleWaitMs, this.signal);
 				return;
 			}
 			await this.docked();
-			active = await this.missions();
+			active = (await this.desk.missions()).active;
 			// Don't hunt with a damaged hull it couldn't afford to repair.
 			if (this.hullFraction() < config.combatRepairBelow) {
 				log.warn(

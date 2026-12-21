@@ -2,11 +2,12 @@ import { SpacemoltClient } from "@spacemolt/lib";
 import { MinerBot } from "./bot.ts";
 import { CombatBot } from "./combat.ts";
 import { config } from "./config.ts";
-import { log, withPlayer } from "./log.ts";
-import { Memory } from "./memory.ts";
+import { errMsg, log, shutdown, withPlayer } from "./log.ts";
+import { Memory, World } from "./memory.ts";
 import { MissionBot } from "./missions.ts";
+import { Pilot } from "./pilot.ts";
 import { Player } from "./player.ts";
-import { players } from "./players.ts";
+import { bootstrapGoal, players } from "./players.ts";
 import { Store } from "./store.ts";
 import type { Catalog } from "./trade.ts";
 import { miningPower } from "./upgrade.ts";
@@ -40,63 +41,77 @@ if (!accounts.length) {
 
 const catalog: Catalog = await client.catalog();
 
-/** One player's bot, with its own memory and (optionally) store. */
+/** One player's bot, with its own view of the shared memory. */
 interface Seat {
 	run: () => Promise<void>;
-	close: () => Promise<void>;
+	/** Write out the player's pending state. */
+	flush: () => Promise<void>;
 }
 
 /**
  * Persistent state (Neon Postgres) when DATABASE_URL is set; otherwise the bot
  * keeps what it learns in memory only. If the database is unreachable at
- * startup, carry on in memory rather than not playing at all. World
- * knowledge is shared through the database; each player keeps its own copy
- * in memory.
+ * startup, carry on in memory rather than not playing at all. One pool and
+ * one copy of the world serve every player in the process, so what one
+ * learns the others use at once.
  */
-async function openState(player: string) {
-	const memory = new Memory();
-	let store: Store | undefined;
-	let miningSpeed: Map<number, number> | undefined;
+async function openWorld(): Promise<{ world: World; store?: Store }> {
+	const world = new World();
 	const databaseUrl = process.env.DATABASE_URL;
-	if (databaseUrl) {
-		try {
-			store = await Store.open({
-				url: databaseUrl,
-				directUrl: process.env.DATABASE_URL_UNPOOLED,
-				player,
-			});
-			const world = await store.loadWorld();
-			memory.load(world);
-			miningSpeed = await store.loadMiningSpeed();
-			memory.loadBoardReads(await store.loadBoardReads());
-			memory.attach(store);
-			log.info(
-				`loaded state: ${world.systems.length} systems, ${world.pois.length} POIs, ${world.prices.length} prices, ${miningSpeed.size} mining speeds`,
-			);
-		} catch (err) {
-			log.warn(
-				`state store unavailable, running in memory: ${err instanceof Error ? err.message : err}`,
-			);
-			await store?.close().catch(() => {});
-			store = undefined;
-		}
-	} else {
+	if (!databaseUrl) {
 		log.info("DATABASE_URL not set: state is kept in memory only");
+		return { world };
 	}
-	/** Write out pending state and close the store. */
-	const close = async () => {
-		await memory.flush();
+	let store: Store | undefined;
+	try {
+		store = await Store.open({
+			url: databaseUrl,
+			directUrl: process.env.DATABASE_URL_UNPOOLED,
+		});
+		const snapshot = await store.loadWorld();
+		world.load(snapshot);
+		world.attach(store);
+		log.info(
+			`loaded world: ${snapshot.systems.length} systems, ${snapshot.pois.length} POIs, ${snapshot.prices.length} prices`,
+		);
+		return { world, store };
+	} catch (err) {
+		log.warn(`state store unavailable, running in memory: ${errMsg(err)}`);
 		await store?.close().catch(() => {});
-	};
-	return { memory, miningSpeed, close };
+		return { world };
+	}
+}
+
+const { world, store } = await openWorld();
+
+/** A player's view of the world, with its own state loaded from the store. */
+async function openPlayer(player: string) {
+	const memory = new Memory(world);
+	let miningSpeed: Map<number, number> | undefined;
+	if (store) {
+		const own = store.forPlayer(player);
+		try {
+			miningSpeed = await own.loadMiningSpeed();
+			memory.loadBoardReads(await own.loadBoardReads());
+			memory.attach(own);
+			log.info(`loaded ${miningSpeed.size} mining speeds`);
+		} catch (err) {
+			log.warn(`player state unavailable, kept in memory: ${errMsg(err)}`);
+		}
+	}
+	return { memory, miningSpeed };
 }
 
 const seats: Seat[] = [];
-/** Write out every player's pending state and close the stores. */
-const closeStore = () => Promise.all(seats.map((s) => s.close()));
+/** Write out pending state and close the store. */
+const closeStore = async () => {
+	await Promise.all(seats.map((s) => s.flush()));
+	await world.flush();
+	await store?.close().catch(() => {});
+};
 
 // Ctrl+C: finish the current action, then stop cleanly.
-const abort = new AbortController();
+const abort = shutdown;
 let stopping = false;
 // SIGTERM is what `docker stop` sends.
 const stop = () => {
@@ -119,31 +134,30 @@ for (const account of accounts) {
 	const player = account.player?.username ?? account.id ?? "unknown";
 	const profile = players[player];
 	if (!profile) continue;
-	const { memory, miningSpeed, close } = await withPlayer(player, () =>
-		openState(player),
+	const { memory, miningSpeed } = await withPlayer(player, () =>
+		openPlayer(player),
 	);
+	// What all of this account's bots share: memory, mission slots, ...
+	const pilot = new Pilot(account, profile, memory, catalog, abort.signal);
 	// Every player can mine: miners for good, the rest to bootstrap funds.
-	const miner = new MinerBot(
-		account,
-		profile,
-		memory,
-		catalog,
-		abort.signal,
-		miningSpeed,
-	);
+	const miner = new MinerBot(pilot, miningSpeed);
 	const role =
 		profile.role === "miner"
 			? miner
 			: profile.role === "hunter"
-				? new CombatBot(account, profile, memory, catalog, abort.signal)
-				: new MissionBot(account, profile, memory, catalog, abort.signal);
+				? new CombatBot(pilot)
+				: new MissionBot(pilot);
 	/** Until when a mission runner mines as fallback work. */
 	let fallbackUntil = 0;
 	if (role !== miner) {
+		// Mining contracts never take every slot: the role needs room.
+		miner.contracts.keepFree = () => config.contractOpenSlots;
+		// A hunter picks its hulls for combat (see CombatBot), not for cargo.
+		if (profile.role === "hunter") miner.buyHulls = () => false;
 		// Bootstrapping: reinvest in mining at first, then save towards the
 		// goal once halfway there, so the player actually reaches it. Mining
 		// as fallback work spends nothing on mining kit.
-		const goal = profile.bootstrapCredits ?? config.bootstrapCredits;
+		const goal = bootstrapGoal(profile);
 		miner.reserve = () =>
 			Date.now() < fallbackUntil
 				? Number.POSITIVE_INFINITY
@@ -173,14 +187,7 @@ for (const account of accounts) {
 			: role;
 	// Bootstrapping also takes the starter jobs (market practice, visits)
 	// whenever it docks, and mines the rest of the time.
-	const starter = new MissionBot(
-		account,
-		profile,
-		memory,
-		catalog,
-		abort.signal,
-		"starter",
-	);
+	const starter = new MissionBot(pilot, "starter");
 	const bootstrap =
 		role === miner
 			? miner
@@ -190,7 +197,10 @@ for (const account of accounts) {
 					},
 				};
 	const p = new Player(account, profile, bootstrap, work, abort.signal);
-	seats.push({ run: () => withPlayer(player, () => p.run()), close });
+	seats.push({
+		run: () => withPlayer(player, () => p.run()),
+		flush: () => memory.flush(),
+	});
 }
 
 await Promise.all(seats.map((s) => s.run()));

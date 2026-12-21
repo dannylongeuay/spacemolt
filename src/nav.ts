@@ -1,6 +1,6 @@
 import type { Account } from "@spacemolt/lib";
 import { config } from "./config.ts";
-import { log } from "./log.ts";
+import { errMsg, log, sleep } from "./log.ts";
 import type { Memory, PoiInfo } from "./memory.ts";
 
 /** Chart the current system into memory (POIs, stations, connections). */
@@ -96,11 +96,11 @@ async function refuelOrTow(account: Account, memory: Memory): Promise<void> {
 		log.warn(
 			`out of fuel with no station here: called a tow (${r?.message ?? "no reply"}); waiting ${wait}s`,
 		);
-		await new Promise((done) => setTimeout(done, wait * 1000));
+		await sleep(wait * 1000);
 		// The tow moves the ship without updating the cached state: re-read
 		// it (a few times, in case the tug is late).
 		for (let i = 0; i < 6 && !account.location?.docked_at; i++) {
-			if (i) await new Promise((done) => setTimeout(done, 15_000));
+			if (i) await sleep(15_000);
 			await account.refresh().catch(() => {});
 		}
 		if (!account.location?.docked_at)
@@ -130,28 +130,13 @@ export async function goToPoi(
 		// a chart shows where it went.
 		if ((err as { code?: string }).code === "invalid_poi") {
 			memory.markGone(poiId, config.poiGoneMs);
-			const msg = err instanceof Error ? err.message : String(err);
+			const msg = errMsg(err);
 			throw new Error(
 				`${poi?.name ?? poiId} isn't here (${msg}); leaving it out for now`,
 			);
 		}
 		throw err;
 	}
-}
-
-/** Dock at a station: in the current system if there is one, else at home. */
-export async function dockAtNearestStation(
-	account: Account,
-	memory: Memory,
-	homeSystem: string,
-): Promise<void> {
-	if (account.location?.docked_at) return;
-	const here = account.location?.system_id;
-	const station =
-		(here && memory.stationsIn(here)[0]) || memory.stationsIn(homeSystem)[0];
-	if (!station) throw new Error("no known station");
-	await goToPoi(account, memory, station.id);
-	await dockAt(account, memory, station);
 }
 
 /**
@@ -168,7 +153,7 @@ export async function dockAt(
 	try {
 		await account.commands.spacemolt.dock();
 	} catch (err) {
-		const msg = err instanceof Error ? err.message : String(err);
+		const msg = errMsg(err);
 		const code = (err as { code?: string }).code;
 		// Docked already (the cached state missed it, e.g. after a tow).
 		if (code === "already_docked") {
@@ -186,4 +171,27 @@ export async function dockAt(
 		}
 		throw err;
 	}
+}
+
+/**
+ * Owning empire of a system ("" = unclaimed, lawless): as known, else read
+ * from the galaxy map and remembered. A failed read counts as lawless this
+ * time, but isn't remembered.
+ */
+export async function systemEmpire(
+	account: Account,
+	memory: Memory,
+	systemId: string,
+): Promise<string> {
+	const known = memory.empire(systemId) ?? memory.system(systemId)?.empire;
+	if (known !== undefined) return known;
+	const sc = (
+		await account.commands.spacemolt
+			.inspect({ id: systemId })
+			.catch(() => undefined)
+	)?.structuredContent as { system?: { empire?: string } } | undefined;
+	if (!sc) return "";
+	const empire = sc.system?.empire ?? "";
+	memory.recordEmpire(systemId, empire);
+	return empire;
 }

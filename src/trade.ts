@@ -1,6 +1,6 @@
 import type { Account, SpacemoltClient } from "@spacemolt/lib";
 import { config } from "./config.ts";
-import { log } from "./log.ts";
+import { errMsg, log } from "./log.ts";
 import type { Memory } from "./memory.ts";
 
 export type Catalog = Awaited<ReturnType<SpacemoltClient["catalog"]>>;
@@ -87,9 +87,7 @@ export async function sellCargo(
 			);
 		} catch (err) {
 			// No storage here: list it after all, at our existing price.
-			log.info(
-				`storing ${name} failed (${err instanceof Error ? err.message : err}); listing it`,
-			);
+			log.info(`storing ${name} failed (${errMsg(err)}); listing it`);
 			await market.create_sell_order({
 				item_id: item.item_id,
 				quantity: remaining,
@@ -155,9 +153,7 @@ async function cancelExtraOrders(
 			.join(", ");
 		log.info(`cancelled ${extra.length} extra sell order(s): ${what}`);
 	} catch (err) {
-		log.info(
-			`tidying orders failed: ${err instanceof Error ? err.message : err}`,
-		);
+		log.info(`tidying orders failed: ${errMsg(err)}`);
 	}
 }
 

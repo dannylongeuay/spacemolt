@@ -1,0 +1,118 @@
+import type { Account } from "@spacemolt/lib";
+import { config } from "./config.ts";
+import { type Commands, MissionDesk } from "./desk.ts";
+import { errMsg, log } from "./log.ts";
+import type { Memory, PoiInfo } from "./memory.ts";
+import { chartCurrentSystem, dockAt, goToPoi } from "./nav.ts";
+import type { Profile } from "./players.ts";
+import type { Catalog } from "./trade.ts";
+
+/**
+ * One account and what every bot playing it shares: its profile, memory,
+ * the catalog, its mission slots (`desk`) and the stop signal, plus the
+ * small things every bot does with its ship.
+ */
+export class Pilot {
+	/** Home system (from the profile, else where the ship started). */
+	readonly home: string;
+	/** The account's mission slots, shared by all its bots. */
+	readonly desk: MissionDesk;
+
+	constructor(
+		readonly account: Account,
+		readonly profile: Profile,
+		readonly memory: Memory,
+		readonly catalog: Catalog,
+		readonly signal: AbortSignal,
+	) {
+		this.home = profile.homeSystem ?? account.location?.system_id ?? "unknown";
+		this.desk = new MissionDesk(account);
+	}
+
+	get s(): Commands {
+		return this.account.commands.spacemolt;
+	}
+
+	get here(): string | undefined {
+		return this.account.location?.system_id ?? undefined;
+	}
+
+	get dockedBase(): string | undefined {
+		return this.account.location?.docked_at ?? undefined;
+	}
+
+	/** Units of an item in the hold. */
+	inCargo(itemId: string): number {
+		return (this.account.cargo ?? [])
+			.filter((c) => c.item_id === itemId)
+			.reduce((n, c) => n + c.quantity, 0);
+	}
+
+	freeCargo(): number {
+		const s = this.account.ship;
+		return s ? s.cargo_capacity - s.cargo_used : 0;
+	}
+
+	/** Cargo space one unit of an item takes (modules take several). */
+	sizeOf(itemId: string): number {
+		return this.catalog.item(itemId)?.size ?? 1;
+	}
+
+	/**
+	 * Repair and refuel when below `repairBelow` / `refuelBelow`. Assumes
+	 * docked; a refusal (e.g. can't afford it) is logged, not thrown.
+	 */
+	async repairAndRefuel(): Promise<void> {
+		const ship = this.account.ship;
+		if (ship && ship.hull < ship.max_hull * config.repairBelow) {
+			const r = await this.s
+				.repair({})
+				.catch((err) => log.info(`repair: ${errMsg(err)}`));
+			if (r) log.info(`repaired hull (${r.delta?.details?.cost ?? "?"}cr)`);
+		}
+		if (ship && ship.fuel < ship.max_fuel * config.refuelBelow) {
+			const r = await this.s
+				.refuel({})
+				.catch((err) => log.info(`refuel: ${errMsg(err)}`));
+			if (r) log.info(`refuelled (${r.delta?.details?.cost ?? "?"}cr)`);
+		}
+	}
+
+	/**
+	 * The station to dock at when nothing better is planned: in this system,
+	 * else at home, else the nearest known one outside lawless space.
+	 */
+	nearestStation(): PoiInfo | undefined {
+		const here = this.here;
+		const local =
+			(here && this.memory.stationsIn(here)[0]) ||
+			this.memory.stationsIn(this.home)[0];
+		if (local) return local;
+		const dist = this.memory.distances(here ?? this.home);
+		let best: { poi: PoiInfo; n: number } | undefined;
+		for (const poi of this.memory.pois()) {
+			if (!poi.baseId || !this.memory.canDock(poi.baseId)) continue;
+			const n = dist.get(poi.systemId);
+			if (n === undefined || (best && n >= best.n)) continue;
+			const empire =
+				this.memory.empire(poi.systemId) ??
+				this.memory.system(poi.systemId)?.empire;
+			if (empire === "") continue;
+			best = { poi, n };
+		}
+		return best?.poi;
+	}
+
+	/** Dock at `nearestStation`. Returns false when no station is known. */
+	async dockNearest(): Promise<boolean> {
+		if (this.dockedBase) return true;
+		const here = this.here;
+		if (here && !this.memory.system(here))
+			await chartCurrentSystem(this.account, this.memory);
+		const station = this.nearestStation();
+		if (!station) return false;
+		await goToPoi(this.account, this.memory, station.id);
+		await dockAt(this.account, this.memory, station);
+		return true;
+	}
+}

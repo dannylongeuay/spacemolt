@@ -49,6 +49,13 @@ rest. Then it turns to its role. If its credits later fall
 below `rebootstrapBelow` (40%) of that, it bootstraps again; a restart uses
 the same 40% line, so restarting alone never sends it back to mining.
 
+Mining contracts never fill a non-miner's last `contractOpenSlots` (2)
+mission slots, and once it is back at its role it abandons mining
+contracts (least progress first) until that many slots are free again, so
+contracts left over from bootstrapping never lock its role out of the board.
+All of a player's bots share its mission slots through one `MissionDesk`
+(`src/desk.ts`).
+
 Any player whose action is refused because it is in a battle (restarted
 mid-fight, or attacked) deals with the battle first: the hunter fights it
 out, everyone else flees.
@@ -104,9 +111,18 @@ booster and repair kits, then:
 1. **Docked**: repairs, sells loot (keeping repair kits), hands in finished
    jobs and takes combat jobs: creature hunts and pirate bounties up to
    `maxPirateTier`, never bounties on leviathans (it doesn't attack them;
-   one held from before is abandoned). It fits a Shield Booster I in a free defense slot and keeps
-   `combatRepairKits` aboard when it can afford them. It sets its home station
-   as its respawn point.
+   one held from before is abandoned). It keeps `combatRepairKits` aboard
+   when it can afford them, and sets its home station as its respawn point.
+   **Refit** (`src/arms.ts`): every weapon and defense module sold there is
+   rated by what it adds to the fit's strength (firepower x hull and
+   shields), in a free slot or replacing the weakest fitted one; the best
+   by strength per credit that adds `combatUpgradeMinGain` (10%) and passes
+   the fit check is bought, and the old module sold. Ammo-fed weapons are
+   skipped. At a shipyard it commissions a bare hull of its empire that
+   carries its modules and adds `combatHullMinGain` (50%) strength, then
+   fetches it and moves everything across, like the miner's hulls. It
+   never spends below the line that would send it back to bootstrapping.
+   (Its bootstrap mining buys no mining hulls.)
 2. **Hunting ground**: the nearest asteroid belt in range not checked in
    `huntRecheckMs`. Wildlife lives at belts; with a pirate bounty open, belts in
    lawless systems (where pirates roam) come first, otherwise it stays in
@@ -276,8 +292,11 @@ background: charted systems, stations and belts, deposits, the ore mix mined at
 each belt (per set of extraction filters), market prices, and its measured
 mining speed. Every mining run is also recorded in `mining_runs`.
 
-- World knowledge is shared by all players; mining speed and runs are per
-  player (the game username).
+- World knowledge is shared by all players, live: one in-process `World`
+  (and one connection pool) serves every player, so a system one charts or
+  a bid one sees is known to the others at once, with or without a
+  database. Mining speed, runs, board reads and stations that refused
+  docking are per player (the game username).
 - Schema migrations live in `src/migrations.ts` and run at startup over
   `DATABASE_URL_UNPOOLED` (direct connection, advisory-locked so several bots
   can start at once). Normal queries use the pooled `DATABASE_URL`.

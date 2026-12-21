@@ -1,5 +1,9 @@
-import { log } from "./log.ts";
-import type { Persistence, WorldSnapshot } from "./store.ts";
+import { errMsg, log } from "./log.ts";
+import type {
+	PlayerPersistence,
+	WorldPersistence,
+	WorldSnapshot,
+} from "./store.ts";
 
 /** One deposit at a mining POI, as last observed. */
 export interface Deposit {
@@ -33,7 +37,7 @@ export interface SystemInfo {
 	chartedAt: number;
 }
 
-interface MemoryData {
+interface WorldData {
 	systems: Record<string, SystemInfo>;
 	pois: Record<string, PoiInfo>;
 	/** Last seen reference (ask) price per item, used to value ore. */
@@ -47,21 +51,50 @@ export const filterKey = (filters: Iterable<string>): string =>
 	[...filters].sort().join(",");
 
 /**
- * Knowledge base: belts, stations, prices and ore mixes. The bot reads it
- * synchronously; when a store is attached, every change is also written to it
- * in the background (in order), and `load` restores it after a restart.
+ * Background writes to a store, applied in order; failures are logged (once
+ * per distinct message), never thrown.
  */
-export class Memory {
-	private readonly data: MemoryData = {
+class WriteQueue<S> {
+	private store?: S;
+	private writes: Promise<void> = Promise.resolve();
+	private lastError = "";
+
+	attach(store: S): void {
+		this.store = store;
+	}
+
+	enqueue(write: (s: S) => Promise<void>): void {
+		const store = this.store;
+		if (!store) return;
+		this.writes = this.writes.then(() =>
+			write(store).catch((err) => {
+				const msg = errMsg(err);
+				if (msg !== this.lastError) log.warn(`store write failed: ${msg}`);
+				this.lastError = msg;
+			}),
+		);
+	}
+
+	/** Wait for pending writes (on shutdown). */
+	flush(): Promise<void> {
+		return this.writes;
+	}
+}
+
+/**
+ * What every player knows about the world: systems, belts, stations, prices,
+ * ore mixes and bids. One instance is shared by all players in the process,
+ * so what one charts or prices the others use at once. Read synchronously;
+ * when a store is attached, every change is also written to it in the
+ * background (in order), and `load` restores it after a restart.
+ */
+export class World {
+	private readonly data: WorldData = {
 		systems: {},
 		pois: {},
 		prices: {},
 		empires: {},
 	};
-	/** When this player last read each mission board, by key (e.g. "contracts:<base_id>"). */
-	private readonly boardReads = new Map<string, number>();
-	/** Stations that refused this player docking (e.g. faction outposts). */
-	private readonly noDock = new Set<string>();
 	/** POIs found missing from where they were charted, until when. */
 	private readonly gone = new Map<string, number>();
 	/** Best bid per item at each station, as last seen there (this run). */
@@ -69,17 +102,14 @@ export class Memory {
 		string,
 		Map<string, { price: number; quantity: number; at: number }>
 	>();
-	private store?: Persistence;
-	/** Pending background writes, chained so they apply in order. */
-	private writes: Promise<void> = Promise.resolve();
-	private lastWriteError = "";
+	private readonly queue = new WriteQueue<WorldPersistence>();
 
 	/** Persist every change to `store` from now on. */
-	attach(store: Persistence): void {
-		this.store = store;
+	attach(store: WorldPersistence): void {
+		this.queue.attach(store);
 	}
 
-	/** Restore what a previous run (or another player) learned. */
+	/** Restore what earlier runs learned. */
 	load(world: WorldSnapshot): void {
 		for (const s of world.systems) this.data.systems[s.id] = s;
 		for (const p of world.pois) this.data.pois[p.id] = p;
@@ -88,37 +118,12 @@ export class Memory {
 		Object.assign(this.data.empires, world.empires);
 	}
 
-	/** Restore this player's board-read times from a previous run. */
-	loadBoardReads(reads: Map<string, number>): void {
-		for (const [k, at] of reads) this.boardReads.set(k, at);
+	flush(): Promise<void> {
+		return this.queue.flush();
 	}
 
-	/** When a board was last read for a purpose (epoch ms), if ever. */
-	boardReadAt(key: string): number | undefined {
-		return this.boardReads.get(key);
-	}
-
-	recordBoardRead(key: string, at = Date.now()): void {
-		this.boardReads.set(key, at);
-		this.enqueue((s) => s.saveBoardRead(key, at));
-	}
-
-	/** Wait for background writes to finish (on shutdown). */
-	async flush(): Promise<void> {
-		await this.writes;
-	}
-
-	/** Queue a background write (in order); failures are logged, never thrown. */
-	enqueue(write: (s: Persistence) => Promise<void>): void {
-		const store = this.store;
-		if (!store) return;
-		this.writes = this.writes.then(() =>
-			write(store).catch((err) => {
-				const msg = err instanceof Error ? err.message : String(err);
-				if (msg !== this.lastWriteError) log.warn(`store write failed: ${msg}`);
-				this.lastWriteError = msg;
-			}),
-		);
+	private enqueue(write: (s: WorldPersistence) => Promise<void>): void {
+		this.queue.enqueue(write);
 	}
 
 	system(id: string): SystemInfo | undefined {
@@ -240,7 +245,154 @@ export class Memory {
 		return b && Date.now() - b.at <= maxAgeMs ? b : undefined;
 	}
 
-	/** Stations in a system (POIs with a base). */
+	/**
+	 * Jumps from `start` to every system reachable over charted connections,
+	 * up to `limit`. Uncharted systems are included (their connections are
+	 * unknown, so the search stops there).
+	 */
+	distances(
+		start: string,
+		limit = Number.POSITIVE_INFINITY,
+	): Map<string, number> {
+		const dist = new Map([[start, 0]]);
+		const queue = [start];
+		for (let i = 0; i < queue.length; i++) {
+			const id = queue[i] as string;
+			const d = dist.get(id) as number;
+			if (d >= limit) continue;
+			for (const next of this.data.systems[id]?.connections ?? []) {
+				if (dist.has(next)) continue;
+				dist.set(next, d + 1);
+				queue.push(next);
+			}
+		}
+		return dist;
+	}
+}
+
+/**
+ * One player's view: the shared `World`, plus what is the player's own
+ * (board reads, stations that refused it docking) and a queue for its own
+ * writes (mining speed, runs, board reads).
+ */
+export class Memory {
+	/** When this player last read each mission board, by key (e.g. "contracts:<base_id>"). */
+	private readonly boardReads = new Map<string, number>();
+	/** Stations that refused this player docking (e.g. faction outposts). */
+	private readonly noDock = new Set<string>();
+	private readonly queue = new WriteQueue<PlayerPersistence>();
+
+	constructor(readonly world: World) {}
+
+	/** Persist this player's changes to `store` from now on. */
+	attach(store: PlayerPersistence): void {
+		this.queue.attach(store);
+	}
+
+	/** Queue a background write of this player's own state. */
+	enqueue(write: (s: PlayerPersistence) => Promise<void>): void {
+		this.queue.enqueue(write);
+	}
+
+	/** Wait for this player's background writes to finish (on shutdown). */
+	flush(): Promise<void> {
+		return this.queue.flush();
+	}
+
+	/** Restore this player's board-read times from a previous run. */
+	loadBoardReads(reads: Map<string, number>): void {
+		for (const [k, at] of reads) this.boardReads.set(k, at);
+	}
+
+	/** When a board was last read for a purpose (epoch ms), if ever. */
+	boardReadAt(key: string): number | undefined {
+		return this.boardReads.get(key);
+	}
+
+	recordBoardRead(key: string, at = Date.now()): void {
+		this.boardReads.set(key, at);
+		this.enqueue((s) => s.saveBoardRead(key, at));
+	}
+
+	// ---- the shared world ------------------------------------------------
+
+	system(id: string): SystemInfo | undefined {
+		return this.world.system(id);
+	}
+
+	poi(id: string): PoiInfo | undefined {
+		return this.world.poi(id);
+	}
+
+	pois(): PoiInfo[] {
+		return this.world.pois();
+	}
+
+	markGone(poiId: string, ms: number): void {
+		this.world.markGone(poiId, ms);
+	}
+
+	recordSystem(
+		sys: SystemInfo,
+		pois: Omit<PoiInfo, "deposits" | "seenAt" | "yields">[],
+	): void {
+		this.world.recordSystem(sys, pois);
+	}
+
+	recordDeposits(poiId: string, deposits: Deposit[]): void {
+		this.world.recordDeposits(poiId, deposits);
+	}
+
+	recordYield(poiId: string, key: string, mined: Record<string, number>): void {
+		this.world.recordYield(poiId, key, mined);
+	}
+
+	markExhausted(poiId: string): void {
+		this.world.markExhausted(poiId);
+	}
+
+	recordEmpire(systemId: string, empire: string): void {
+		this.world.recordEmpire(systemId, empire);
+	}
+
+	empire(systemId: string): string | undefined {
+		return this.world.empire(systemId);
+	}
+
+	recordPrice(itemId: string, price: number): void {
+		this.world.recordPrice(itemId, price);
+	}
+
+	price(itemId: string): number | undefined {
+		return this.world.price(itemId);
+	}
+
+	recordBids(
+		baseId: string,
+		bids: { itemId: string; price: number; quantity: number }[],
+	): void {
+		this.world.recordBids(baseId, bids);
+	}
+
+	bid(
+		baseId: string,
+		itemId: string,
+		maxAgeMs: number,
+	): { price: number; quantity: number } | undefined {
+		return this.world.bid(baseId, itemId, maxAgeMs);
+	}
+
+	distances(start: string, limit?: number): Map<string, number> {
+		return this.world.distances(start, limit);
+	}
+
+	// ---- stations, as this player may use them ---------------------------
+
+	/** The station POI of a base, if charted. */
+	stationOfBase(baseId: string): PoiInfo | undefined {
+		return this.pois().find((p) => p.baseId === baseId);
+	}
+
 	/** Stations in a system this player may dock at. */
 	stationsIn(systemId: string): PoiInfo[] {
 		return this.pois().filter(

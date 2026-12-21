@@ -1,7 +1,7 @@
 import type { Account } from "@spacemolt/lib";
 import { config } from "./config.ts";
 import { type Economy, type Fit, filteredBy } from "./economy.ts";
-import { log } from "./log.ts";
+import { errMsg, log, logChanged } from "./log.ts";
 import type { PoiInfo } from "./memory.ts";
 import type { Catalog } from "./trade.ts";
 
@@ -58,8 +58,19 @@ export interface Shop {
 	price: number;
 }
 
-/** Modules whose install failed this session: never bought again. */
-const failed = new Set<string>();
+/**
+ * Modules whose install failed this session, per account: never bought again
+ * by that player (another's hull may take them).
+ */
+const failedInstalls = new WeakMap<Account, Set<string>>();
+const failed = (account: Account): Set<string> => {
+	let s = failedInstalls.get(account);
+	if (!s) {
+		s = new Set();
+		failedInstalls.set(account, s);
+	}
+	return s;
+};
 /** "class:module" pairs the fit check refused: not on this hull class. */
 const noFit = new Set<string>();
 
@@ -69,14 +80,6 @@ const remoteMarkets = new Map<
 	string,
 	{ at: number; asks: Map<string, number> }
 >();
-
-let lastLogged = "";
-/** Log a status line only when it changes, so repeats don't spam every dock. */
-function logChanged(msg: string): void {
-	if (msg === lastLogged) return;
-	lastLogged = msg;
-	log.info(msg);
-}
 
 export const fitted = (account: Account): FittedModule[] =>
 	(account.state.modules ?? []) as FittedModule[];
@@ -97,7 +100,7 @@ export function miningPower(account: Account, catalog: Catalog): number {
 }
 
 /** Lowest ask per item at a station (the docked one when baseId is omitted). */
-async function marketAsks(
+export async function marketAsks(
 	account: Account,
 	baseId?: string,
 ): Promise<Map<string, number>> {
@@ -224,7 +227,10 @@ function upgradeOptions(
 	};
 
 	for (const item of catalog.items as readonly ModuleStats[]) {
-		if (failed.has(item.id) || noFit.has(`${ship.class_id}:${item.id}`))
+		if (
+			failed(account).has(item.id) ||
+			noFit.has(`${ship.class_id}:${item.id}`)
+		)
 			continue;
 		const canUse: boolean = usable(item);
 		if (canUse) {
@@ -253,11 +259,20 @@ function upgradeOptions(
 }
 
 /** Validate a candidate with the server's fit preview. */
-async function fits(account: Account, c: Candidate): Promise<boolean> {
+/**
+ * Whether the fit with `remove` (a fitted module, if any) swapped for one
+ * `install` passes the server's fit preview (CPU, power, slots). A refusal
+ * is logged.
+ */
+export async function fitsWith(
+	account: Account,
+	install: string,
+	remove?: FittedModule,
+): Promise<boolean> {
 	const plan = fitted(account)
-		.filter((m) => m.module_id !== c.replace?.module_id)
+		.filter((m) => m.module_id !== remove?.module_id)
 		.map((m) => m.type_id);
-	plan.push(c.install.id);
+	plan.push(install);
 	const res = (
 		await account.commands.spacemolt_ship
 			.fit_preview({ modules: plan })
@@ -266,10 +281,13 @@ async function fits(account: Account, c: Candidate): Promise<boolean> {
 	if (!res) return false;
 	if (!res.valid)
 		log.info(
-			`upgrade ${c.install.id} won't fit: ${res.issues.map((i) => i.code).join(", ")}`,
+			`upgrade ${install} won't fit: ${res.issues.map((i) => i.code).join(", ")}`,
 		);
 	return res.valid;
 }
+
+const fits = (account: Account, c: Candidate) =>
+	fitsWith(account, c.install.id, c.replace);
 
 const describe = (c: Candidate) =>
 	`${c.install.id}${c.replace ? ` (replacing ${c.replace.type_id})` : ""}, +${Math.round(c.extra)}cr/h (+${Math.round(c.gain * 100)}%), ${c.price}cr${c.shop ? ` at ${c.shop.name}` : ""}, pays back in ${c.extra > 0 ? `${(c.price / c.extra).toFixed(1)}h` : "?"}`;
@@ -302,6 +320,7 @@ export async function applyUpgrades(
 		const options = upgradeOptions(account, catalog, economy);
 		if (!options.length) {
 			logChanged(
+				"upgrade",
 				`no upgrade adds ${Math.round(config.upgradeMinGain * 100)}% earnings at a known belt`,
 			);
 			return;
@@ -348,6 +367,7 @@ export async function applyUpgrades(
 				noFit.add(key);
 			}
 			logChanged(
+				"upgrade",
 				closest
 					? `no upgrade pays back within ${config.maxPaybackHours}h (closest: ${describe(closest)})`
 					: "no worthwhile upgrade is sold at any known station in range",
@@ -383,6 +403,7 @@ export async function applyUpgrades(
 			}
 			if (next)
 				logChanged(
+					"upgrade",
 					`next upgrade: ${describe(next)} (have ${credits}cr, reserve ${reserve}cr)`,
 				);
 			return;
@@ -415,11 +436,8 @@ export async function applyUpgrades(
 			);
 		} catch (err) {
 			// Don't buy it again every dock; the module stays in cargo (kept).
-			failed.add(choice.install.id);
-			log.error(
-				`install ${choice.install.id} failed:`,
-				err instanceof Error ? err.message : err,
-			);
+			failed(account).add(choice.install.id);
+			log.error(`install ${choice.install.id} failed:`, errMsg(err));
 			if (choice.replace)
 				await account.commands.spacemolt
 					.install_mod({ id: choice.replace.type_id })

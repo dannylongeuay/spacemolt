@@ -253,7 +253,9 @@ station, keeping `missionFloat` (10,000cr) as working capital:
   saves up for that instead. A finished hull is fetched when it is near, or
   when there is no mission to fly for; then it also visits its empire's
   capital shipyard every `shipyardTripMs` (12h) when a better hull exists.
-  Cargo is stored during the switch and taken aboard again. Nothing is bought
+  A hull must have room for a fitted survey scanner (and a miner's laser).
+  No modules are bought while a hull is on order. Cargo is stored during the
+  switch and taken aboard again. Nothing is bought
   while a smuggling job is open.
 
 ## Trading

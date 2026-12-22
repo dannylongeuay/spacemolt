@@ -180,6 +180,7 @@ export class Shipyard {
 	async service(): Promise<PoiInfo | undefined> {
 		const here = this.account.location?.docked_at;
 		if (!here) return;
+		this.building = false;
 
 		const commissions =
 			(
@@ -232,6 +233,7 @@ export class Shipyard {
 				!/cancel|fail|complete|deliver|claim/i.test(c.status),
 		);
 		if (pending) {
+			this.building = true;
 			logChanged(
 				this.plan.name,
 				`commission ${pending.ship_class_id} at ${pending.base_name ?? pending.base_id}: ${pending.status}${pending.ticks_remaining !== undefined ? `, ${pending.ticks_remaining} ticks left` : ""}`,
@@ -241,6 +243,9 @@ export class Shipyard {
 
 		await this.maybeCommission(here);
 	}
+
+	/** A hull was on order when last looked (see `service`). */
+	building = false;
 
 	/** Ask the plan for a better hull here and commission it. */
 	private async maybeCommission(here: string): Promise<void> {
@@ -256,6 +261,7 @@ export class Shipyard {
 			id: pick.id,
 			bare_hull: true,
 		});
+		this.building = true;
 		log.info(
 			`commissioned ${pick.id} (${pick.summary}) for ${res.delta?.details?.credits_paid ?? "?"}cr, status ${res.delta?.details?.status ?? "?"}`,
 		);

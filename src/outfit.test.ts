@@ -268,6 +268,46 @@ describe("MissionHulls", () => {
 		expect(hulls().wanted()).toBe(false);
 	});
 
+	test("a hull without room for the scanner is neither bought nor flown", async () => {
+		const barge = hull("freighter", 540, 3, { utility_slots: 0 });
+		const o = { credits: 100_000, ships: [barge] };
+		expect(setup(o).hulls().wanted()).toBe(true);
+		const s = setup({ ...o, modules: ["scanner"] });
+		expect(await s.hulls().choose(current)).toBeUndefined();
+		// The one stored here already stays where it is.
+		await new Shipyard(
+			s.account,
+			s.catalog,
+			new Memory(new World()),
+			s.hulls(),
+		).service();
+		expect(s.calls).toEqual([]);
+	});
+
+	test("knows when a hull is on order", async () => {
+		const s = setup({ credits: 100_000, ships: [small] });
+		const ship = s.account.commands.spacemolt_ship as unknown as Record<
+			string,
+			unknown
+		>;
+		ship.list_ships = async () => ({ structuredContent: { ships: [] } });
+		const commissions = [{ ship_class_id: "small", status: "sourcing" }];
+		ship.commission_status = async () => ({
+			structuredContent: { commissions },
+		});
+		const yard = new Shipyard(
+			s.account,
+			s.catalog,
+			new Memory(new World()),
+			s.hulls(0),
+		);
+		await yard.service();
+		expect(yard.building).toBe(true);
+		commissions.pop();
+		await yard.service();
+		expect(yard.building).toBe(false);
+	});
+
 	test("switching keeps the cargo", async () => {
 		const { account, catalog, calls, hulls } = setup({
 			credits: 100_000,

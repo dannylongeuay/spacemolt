@@ -308,7 +308,7 @@ export class MissionHulls implements HullPlan {
 		private readonly keepMining = false,
 	) {}
 
-	/** Everything that comes off; what doesn't fit the new hull is sold. */
+	/** Everything that comes off; what doesn't fit the new hull is stored. */
 	transferable(): FittedModule[] {
 		return fitted(this.account).filter((m) => !statsOf(this.catalog, m)?.fixed);
 	}
@@ -362,9 +362,30 @@ export class MissionHulls implements HullPlan {
 			: undefined;
 	}
 
-	/** By the bare class, so a stored hull isn't judged by today's modules. */
+	/**
+	 * Whether a class can carry the modules the work depends on: survey
+	 * scanners (exploration jobs) and, for a miner, a laser.
+	 */
+	private carriesKit(cls: ShipClassStats): boolean {
+		const mods = this.transferable().map((m) => statsOf(this.catalog, m));
+		const kit = mods.filter((m) => (m?.survey_power ?? 0) > 0);
+		const laser = mods.find((m) => (m?.mining_power ?? 0) > 0);
+		if (this.keepMining && laser) kit.push(laser);
+		const sum = (f: (m?: HaulerStats) => number | undefined) =>
+			kit.reduce((n, m) => n + (f(m) ?? 0), 0);
+		return (
+			kit.length <= cls.utility_slots &&
+			sum((m) => m?.cpu_usage) <= cls.cpu_capacity &&
+			sum((m) => m?.power_usage) <= cls.power_capacity
+		);
+	}
+
+	/**
+	 * By the bare class, so a stored hull isn't judged by today's modules; 0
+	 * when it can't carry the kit, so it is neither bought nor switched to.
+	 */
 	rank(cls: ShipClassStats): number {
-		return this.rate(cls, false);
+		return this.carriesKit(cls) ? this.rate(cls, false) : 0;
 	}
 
 	/**

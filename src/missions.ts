@@ -660,11 +660,14 @@ export class MissionBot {
 		});
 		let stop = this.hullAt;
 		const n = stop ? await this.jumps(stop.systemId) : null;
-		if (n === null || n > config.refitTripJumps)
+		if (n === null || n > config.refitTripJumps) {
+			// A new hull is coming: modules bought now might not fit it.
+			if (stop || this.shipyard.building) return false;
 			stop = await this.outfitter.upgrade(this.upgradeReserve).catch((err) => {
 				log.error("outfitter:", errMsg(err));
 				return undefined;
 			});
+		}
 		if (!stop || this.signal.aborted) return false;
 		// Look again on arrival, whenever it last did there.
 		if (stop.baseId) this.refitAt.delete(stop.baseId);
@@ -683,6 +686,7 @@ export class MissionBot {
 		if (active.some((m) => this.isSmuggling(m))) return false;
 		let stop = this.hullAt;
 		if (!stop) {
+			if (this.shipyard.building) return false;
 			if (Date.now() - this.shipyardTripAt < config.shipyardTripMs)
 				return false;
 			const capital = capitals[this.profile.empire];

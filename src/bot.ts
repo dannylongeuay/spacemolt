@@ -474,6 +474,29 @@ export class MinerBot {
 		return true;
 	}
 
+	/** A haul of stored ore is under way. */
+	get hauling(): boolean {
+		return !!this.hauler?.plan;
+	}
+
+	/**
+	 * Does mining pay? "good" when the best known belt (open contracts
+	 * counted) should earn `minerMinIncome` an hour, "unchecked" when none is
+	 * worth anything but some belt or system in range wasn't looked at lately,
+	 * else "poor".
+	 */
+	outlook(): "good" | "poor" | "unchecked" {
+		this.bids = undefined;
+		const fit = this.economy.fitOf(
+			this.account,
+			miningPower(this.account, this.catalog),
+		);
+		const best = this.economy.best(fit, true);
+		if (best.cph >= config.minerMinIncome) return "good";
+		if (best.poi) return "poor";
+		return this.chooseTarget().kind === "idle" ? "poor" : "unchecked";
+	}
+
 	/**
 	 * Is any ore left at the current belt worth something: a bid in range or
 	 * an open contract? Always true unless `bidsOnly`. Goes by the deposits

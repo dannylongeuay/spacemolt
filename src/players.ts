@@ -17,6 +17,8 @@ export interface Profile {
 	homeSystem?: string;
 	/** Operate in systems at most this many jumps from home. */
 	maxJumps: number;
+	/** Miner: range for the missions it runs when mining doesn't pay. */
+	missionJumps?: number;
 	/**
 	 * Mine until holding this many credits before turning to the role
 	 * (default `config.bootstrapCredits`; miners never switch).
@@ -27,8 +29,17 @@ export interface Profile {
 }
 
 export const players: Record<string, Profile> = {
-	/** Nebula miner: mines and sells ore, reinvests in lasers, cargo and hulls. */
-	Dean: { role: "miner", empire: "nebula", homeSystem: "haven", maxJumps: 2 },
+	/**
+	 * Nebula miner: mines and sells ore, reinvests in lasers, cargo and hulls.
+	 * Runs missions while no belt in range pays.
+	 */
+	Dean: {
+		role: "miner",
+		empire: "nebula",
+		homeSystem: "haven",
+		maxJumps: 2,
+		missionJumps: 4,
+	},
 	/**
 	 * Solarian mission runner: keeps mission slots full of deliveries and
 	 * visits that point the same way, and works the storyline chains.

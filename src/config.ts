@@ -39,6 +39,13 @@ export const config = {
 	 */
 	unbidValueShare: 0.2,
 
+	/**
+	 * A miner runs missions when no belt in range is expected to pay this many
+	 * credits per hour, for `minerMissionsMs` before it checks belts again.
+	 */
+	minerMinIncome: 1000,
+	minerMissionsMs: 6 * 60 * 60 * 1000,
+
 	/** Re-visit a known belt after this long even if it looked depleted. */
 	staleAfterMs: 2 * 60 * 60 * 1000,
 	/** When there is nowhere worth mining, wait this long before re-checking. */

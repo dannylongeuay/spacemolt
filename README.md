@@ -321,7 +321,12 @@ settles at the reach where there is work.
 
 ## Mining/trading bot
 
-For a `miner` profile:
+For a `miner` profile. While no belt in range is expected to pay
+`minerMinIncome` (1,000cr/h) and all were checked lately, it runs missions
+instead (`src/minerwork.ts`), like a mission runner with range
+`missionJumps`, keeping its mining kit fitted. After `minerMissionsMs` (6h) it
+takes no new ones, finishes those it flies for and checks the belts again.
+
 
 1. **Find ore**: picks the known asteroid belt within `maxJumps` of its home
    system (only in its empire's policed space) with the best

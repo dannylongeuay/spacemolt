@@ -118,6 +118,8 @@ export class Outfitter {
 		 * to bootstrapping needs it.
 		 */
 		private readonly shedLasers: () => boolean = () => false,
+		/** A miner running missions meanwhile: never touch its mining kit. */
+		private readonly keepMining = false,
 	) {}
 
 	/** The server's figures for a planned set of modules, if it allows it. */
@@ -154,7 +156,7 @@ export class Outfitter {
 		const filter = utility.find((m) =>
 			String(of(m)?.special ?? "").startsWith("filter_"),
 		);
-		const useless = spareLasers[0] ?? filter;
+		const useless = this.keepMining ? undefined : (spareLasers[0] ?? filter);
 		const smallest = (f: (m?: HaulerStats) => number) =>
 			utility
 				.filter((m) => f(of(m)) > 0 && !of(m)?.special)
@@ -302,6 +304,8 @@ export class MissionHulls implements HullPlan {
 		private readonly empire: string,
 		/** Credits it may spend on a hull. */
 		private readonly budget: () => number,
+		/** A miner running missions meanwhile: its lasers move over first. */
+		private readonly keepMining = false,
 	) {}
 
 	/** Everything that comes off; what doesn't fit the new hull is sold. */
@@ -312,6 +316,8 @@ export class MissionHulls implements HullPlan {
 	installFirst(m: FittedModule): number {
 		const st = statsOf(this.catalog, m);
 		if ((st?.survey_power ?? 0) > 0) return 1000;
+		if (this.keepMining && (st?.mining_power ?? 0) > 0)
+			return 500 + (st?.mining_power ?? 0);
 		if ((st?.cargo_bonus ?? 0) > 0) return 100 + (st?.cargo_bonus ?? 0);
 		return (st?.speed_bonus ?? 0) > 0 ? 100 : 0;
 	}

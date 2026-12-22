@@ -4,6 +4,7 @@ import { CombatBot } from "./combat.ts";
 import { config } from "./config.ts";
 import { errMsg, log, logChanged, shutdown, withPlayer } from "./log.ts";
 import { Memory, World } from "./memory.ts";
+import { MinerWork } from "./minerwork.ts";
 import { MissionBot } from "./missions.ts";
 import { Pilot } from "./pilot.ts";
 import { Player } from "./player.ts";
@@ -161,9 +162,16 @@ for (const account of accounts) {
 	/** Credits a role never trades below: less would send it back to bootstrapping. */
 	const floor =
 		config.creditReserve + Math.ceil(goal * config.rebootstrapBelow);
+	/** Missions a miner runs while mining doesn't pay (see MinerWork). */
+	const sideMissions =
+		role === miner ? new MissionBot(pilot, "missions") : undefined;
 	const trader = new Trader(pilot, {
 		range: () =>
-			role instanceof MissionBot ? role.workRange : profile.maxJumps,
+			role instanceof MissionBot
+				? role.workRange
+				: minerWork?.onMissions && sideMissions
+					? sideMissions.workRange
+					: profile.maxJumps,
 		budget: () =>
 			role instanceof MissionBot
 				? Math.min(credits() - floor, credits() * config.tradeBudgetShare)
@@ -176,6 +184,13 @@ for (const account of accounts) {
 		miner.bidsOnly = () => true;
 	}
 	let surveyedAt = 0;
+	/** Read stale markets in range ahead of need, now and then. */
+	const survey = async () => {
+		if (Date.now() - surveyedAt < config.tradeSurveyMs) return;
+		surveyedAt = Date.now();
+		await trader.survey().catch(() => 0);
+	};
+	const minerWork = sideMissions && new MinerWork(miner, sideMissions, survey);
 	const trading = () =>
 		!!trader.plan || (fallbackKind === "trading" && Date.now() < fallbackUntil);
 	if (role !== miner) {
@@ -233,10 +248,7 @@ for (const account of accounts) {
 					step: async () => {
 						// Read stale markets in range ahead of need: trading and
 						// goods sourcing (and every other player) use them.
-						if (Date.now() - surveyedAt >= config.tradeSurveyMs) {
-							surveyedAt = Date.now();
-							await trader.survey().catch(() => 0);
-						}
+						await survey();
 						// A run under way is finished even past the window: its
 						// goods are aboard. Then the next run, while the window lasts.
 						if (trading()) {
@@ -256,13 +268,13 @@ for (const account of accounts) {
 								? "fallback mining"
 								: profile.role,
 				}
-			: role;
+			: (minerWork ?? role);
 	// Bootstrapping also takes the starter jobs (market practice, visits)
 	// whenever it docks, and mines the rest of the time.
 	const starter = new MissionBot(pilot, "starter");
 	const bootstrap =
 		role === miner
-			? miner
+			? work
 			: {
 					step: async () => {
 						if (!(await starter.tryStep())) await miner.step();

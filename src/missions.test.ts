@@ -417,13 +417,22 @@ describe("miner", () => {
 			};
 		bot.bidsOnly = () => true;
 		bot.tourBoards = () => false;
-		return { bot, mined: () => mined };
+		return { bot, memory: w.memory, mined: () => mined };
 	}
 
 	test("leaves ore nobody in range bids for", async () => {
 		const m = miner(0);
 		await m.bot.step();
 		expect(m.mined()).toBe(0);
+	});
+
+	test("outlook: poor once the belt was seen and nobody buys its ore", () => {
+		const m = miner(0);
+		expect(m.bot.outlook()).toBe("unchecked");
+		m.memory.recordDeposits("belt", [
+			{ item_id: "iron_ore", richness: 50, remaining: 1000 },
+		]);
+		expect(m.bot.outlook()).toBe("poor");
 	});
 
 	test("mines ore with a buyer", async () => {

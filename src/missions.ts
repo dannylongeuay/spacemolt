@@ -168,6 +168,10 @@ export class MissionBot {
 	 * Returns whether it took it up.
 	 */
 	fallback?: () => Promise<boolean>;
+	/** Whether to take new missions (off while a miner winds them down). */
+	takeJobs: () => boolean = () => true;
+	/** Flying for a mission, as of the last step. */
+	flying = false;
 	/** When it last turned to fallback work. */
 	private lastFallback = 0;
 
@@ -194,6 +198,7 @@ export class MissionBot {
 				(this.account.credits ?? 0) >=
 				config.shedLasersAt *
 					(bootstrapGoal(this.profile) || config.bootstrapCredits),
+			this.profile.role === "miner",
 		);
 		this.hulls = new MissionHulls(
 			this.account,
@@ -206,6 +211,7 @@ export class MissionBot {
 					credits * config.missionHullShare,
 				);
 			},
+			this.profile.role === "miner",
 		);
 		this.shipyard = new Shipyard(
 			this.account,
@@ -309,7 +315,8 @@ export class MissionBot {
 	 * as its reach grows while it finds nothing to do.
 	 */
 	private get range(): number {
-		return this.profile.maxJumps + this.reach.jumps + this.wealthJumps;
+		const jumps = this.profile.missionJumps ?? this.profile.maxJumps;
+		return jumps + this.reach.jumps + this.wealthJumps;
 	}
 
 	/**
@@ -943,7 +950,7 @@ export class MissionBot {
 	/** Read the board here and fill free slots with the best missions. */
 	private async fillSlots(missions: Missions): Promise<number> {
 		const baseId = this.dockedBase;
-		if (!baseId) return 0;
+		if (!baseId || !this.takeJobs()) return 0;
 		const free = freeSlots(missions);
 		const last = this.boardReadAt.get(baseId) ?? 0;
 		if (Date.now() - last < config.boardRefreshMs) return 0;
@@ -1427,6 +1434,7 @@ export class MissionBot {
 		if (await this.turnIn(missions.active)) missions = await desk.missions();
 
 		const pick = await this.pickDestination(missions.active);
+		this.flying = !!pick;
 		if (pick) {
 			log.info(
 				`heading to ${this.describe(pick.dest)} (${missions.active.length}/${missions.max_missions} missions)`,
@@ -1462,6 +1470,7 @@ export class MissionBot {
 			if (handled) return true;
 		}
 
+		if (!this.takeJobs()) return true;
 		if (await this.shipyardTrip(missions.active)) return true;
 
 		// Nothing to do here: look at another board, else wait for this one.

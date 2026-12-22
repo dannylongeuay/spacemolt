@@ -174,11 +174,23 @@ export const config = {
 	/** Fly at most this many jumps out of the way for a module or built hull. */
 	refitTripJumps: 3,
 	/**
-	 * With no mission to fly for: visit the empire's capital shipyard, at most
-	 * this many jumps away, this often, when a better hull is within reach.
+	 * Visit the empire's capital shipyard, at most this many jumps away, this
+	 * often, when a better hull is within reach; missions wait meanwhile.
+	 * Players roam far: on 2026-12-22 Solo worked 13 jumps from its capital,
+	 * Dupe 20.
 	 */
-	shipyardTripJumps: 12,
+	shipyardTripJumps: 25,
 	shipyardTripMs: 12 * 60 * 60 * 1000,
+	/**
+	 * Smuggling and courier jobs are finished before that trip, taking no new ones; if
+	 * that takes longer than this the trip is put off to the next time.
+	 */
+	shipyardHoldMs: 2 * 60 * 60 * 1000,
+	/**
+	 * A hull costs at least this many times its materials' catalog value
+	 * (quotes of 2026-12-21: 1.4 to 2.4 times).
+	 */
+	hullPriceFactor: 1.3,
 	/**
 	 * A mission runner with this many times its bootstrap goal gives up its
 	 * mining laser's slot (it won't need to bootstrap again).

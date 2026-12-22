@@ -46,6 +46,7 @@ export interface ShipClassStats {
 	base_speed?: number;
 	/** Size class: bigger hulls burn more fuel. */
 	scale?: number;
+	build_materials?: { item_id: string; quantity: number }[];
 	hidden?: boolean;
 	/** Prestige hulls: only for pilots with the achievement. */
 	required_achievement?: string;

@@ -607,7 +607,100 @@ describe("fuel", () => {
 	});
 });
 
+describe("shipyard trip", () => {
+	/** A world whose system b holds the capital, with a better hull to buy. */
+	function world(active: Active[] = [], materials = 1) {
+		const w = fakeWorld(active);
+		const hull = (id: string, cargo_capacity: number) => ({
+			id,
+			name: id,
+			faction: "solarian",
+			cargo_capacity,
+			base_speed: 2,
+			cpu_capacity: 10,
+			power_capacity: 10,
+			utility_slots: 2,
+			build_materials: [{ item_id: "steel", quantity: materials }],
+		});
+		const ships = [hull("shuttle", 50), hull("freighter", 400)];
+		Object.assign(w.pilot.catalog, {
+			ships,
+			ship: (id: string) => ships.find((s) => s.id === id),
+			item: () => ({ base_value: 1000 }),
+		});
+		w.world.recordSystem(
+			{ id: "b", connections: ["a"], chartedAt: Date.now() } as never,
+			[
+				{
+					id: "st_b",
+					systemId: "b",
+					type: "station",
+					name: "Capital",
+					baseId: "confederacy_central_command",
+				},
+			],
+		);
+		return w;
+	}
+	const job = (type: string, more: Partial<Active> = {}): Active =>
+		({
+			mission_id: `${type}_1`,
+			title: type,
+			type,
+			percent_complete: 0,
+			rewards: { credits: 100 },
+			objectives: [
+				{
+					type: "deliver_item",
+					item_id: "parcel",
+					completed: false,
+					current: 0,
+					required: 1,
+					target_base: "base_a",
+				},
+			],
+			...more,
+		}) as unknown as Active;
+	const trip = (w: ReturnType<typeof fakeWorld>, active: Active[]) =>
+		(
+			w.bot as unknown as { shipyardTrip: (a: Active[]) => Promise<boolean> }
+		).shipyardTrip(active);
+
+	test("goes even with missions under way, once", async () => {
+		const active = [job("delivery")];
+		const w = world(active);
+		expect(await trip(w, active)).toBe(true);
+		expect(w.visits).toEqual(["b"]);
+		expect(await trip(w, active)).toBe(false);
+	});
+
+	test("not for a hull it can't afford", async () => {
+		expect(await trip(world([], 1000), [])).toBe(false);
+	});
+
+	test("a mission about to expire comes first", async () => {
+		const active = [job("delivery", { expires_in_ticks: 20 })];
+		expect(await trip(world(active), active)).toBe(false);
+	});
+
+	test("smuggling jobs are finished first, and none taken", async () => {
+		const active = [job("smuggling")];
+		const w = world(active);
+		const hold = w.bot as unknown as { holdCargoJobs: boolean };
+		expect(await trip(w, active)).toBe(false);
+		expect(hold.holdCargoJobs).toBe(true);
+		expect(await trip(w, [])).toBe(true);
+		expect(hold.holdCargoJobs).toBe(false);
+	});
+});
+
 describe("navigation", () => {
+	test("restarted mid-jump: waits to be placed, not for a station", async () => {
+		const w = fakeWorld();
+		(w.pilot.account as { location: unknown }).location = { system_id: "" };
+		await expect(w.pilot.dockNearest()).rejects.toThrow("no_current_system");
+	});
+
 	test("a mobile station that moved is put where the server says it is", async () => {
 		const w = fakeWorld();
 		(w.pilot.account as { location: unknown }).location = {

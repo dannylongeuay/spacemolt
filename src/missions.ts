@@ -12,7 +12,7 @@ import {
 	Tally,
 } from "./desk.ts";
 import { Shipyard } from "./hull.ts";
-import { errMsg, log } from "./log.ts";
+import { errMsg, log, logChanged } from "./log.ts";
 import type { Memory, PoiInfo } from "./memory.ts";
 import {
 	chartCurrentSystem,
@@ -159,6 +159,9 @@ export class MissionBot {
 	/** Where a finished hull waits, too far to fetch at once. */
 	private hullAt?: PoiInfo;
 	private shipyardTripAt = 0;
+	/** Taking no smuggling or courier jobs: a shipyard trip is due (since `holdSince`). */
+	private holdCargoJobs = false;
+	private holdSince?: number;
 	/** Jumps from here it works within (its range, widened by reach). */
 	get workRange(): number {
 		return this.range;
@@ -676,30 +679,71 @@ export class MissionBot {
 	}
 
 	/**
-	 * With no mission to fly for: fetch a finished hull, else visit the
-	 * empire's shipyard when it could afford a better one. Returns whether it
+	 * Fetch a finished hull, or visit the empire's shipyard when it could
+	 * afford a better one, even with missions under way: a bigger, faster ship
+	 * pays for the detour. Not when one of them would expire meanwhile, and
+	 * only once smuggling and courier jobs are done (see `refit`). Returns whether it
 	 * flew there.
 	 */
 	private async shipyardTrip(active: Active[]): Promise<boolean> {
-		const credits = this.account.credits ?? 0;
-		if (credits <= this.upgradeReserve) return false;
-		if (active.some((m) => this.isSmuggling(m))) return false;
-		let stop = this.hullAt;
-		if (!stop) {
-			if (this.shipyard.building) return false;
+		this.holdCargoJobs = false;
+		if ((this.account.credits ?? 0) <= this.upgradeReserve) return false;
+		if (!this.hullAt) {
+			if (this.shipyard.building || !this.takeJobs()) return false;
 			if (Date.now() - this.shipyardTripAt < config.shipyardTripMs)
 				return false;
-			const capital = capitals[this.profile.empire];
-			stop = capital ? this.memory.stationOfBase(capital) : undefined;
-			if (!stop || stop.baseId === this.dockedBase || !this.hulls.wanted())
-				return false;
 		}
+		const capital = capitals[this.profile.empire];
+		const stop = this.hullAt ?? (capital && this.memory.stationOfBase(capital));
+		if (!stop) return false;
+		if (stop.baseId === this.dockedBase) return false;
+		if (!this.hullAt && !this.hulls.wanted()) return false;
 		const n = await this.jumps(stop.systemId);
-		if (n === null || n > config.shipyardTripJumps) return false;
+		if (n === null || n > config.shipyardTripJumps) {
+			logChanged(
+				"shipyard",
+				`the shipyard at ${stop.name} is ${n ?? "an unknown number of"} jumps away: too far`,
+			);
+			return false;
+		}
+		// There and back.
+		const ticks = 2 * n * config.missionTicksPerJump;
+		const urgent = active.find(
+			(m) =>
+				!m.no_expiry &&
+				(m.expires_in_ticks ?? 0) > 0 &&
+				(m.expires_in_ticks ?? 0) < ticks,
+		);
+		if (urgent) {
+			logChanged("shipyard", `"${urgent.title}" comes before the shipyard`);
+			return false;
+		}
+		// Lent or contraband goods aboard: losing them is charged to the pilot.
+		if (
+			active.some((m) => this.isSmuggling(m) || this.couriers.has(m.mission_id))
+		) {
+			this.holdSince ??= Date.now();
+			if (Date.now() - this.holdSince < config.shipyardHoldMs) {
+				this.holdCargoJobs = true;
+				logChanged(
+					"shipyard",
+					`finishing smuggling and courier jobs, then visiting the shipyard at ${stop.name}`,
+				);
+				return false;
+			}
+			log.info(
+				"smuggling or courier jobs won't finish; putting the shipyard trip off",
+			);
+			this.holdSince = undefined;
+			this.shipyardTripAt = Date.now();
+			this.hullAt = undefined;
+			return false;
+		}
+		this.holdSince = undefined;
 		this.shipyardTripAt = Date.now();
 		this.hullAt = undefined;
 		if (stop.baseId) this.refitAt.delete(stop.baseId);
-		log.info(`no mission to fly for; visiting the shipyard at ${stop.name}`);
+		log.info(`visiting the shipyard at ${stop.name}, ${n} jump(s) away`);
 		await this.goTo({ systemId: stop.systemId, baseId: stop.baseId });
 		return true;
 	}
@@ -986,7 +1030,10 @@ export class MissionBot {
 		const doable: { offer: Offer; score: number }[] = [];
 		const skipped = new Tally();
 		for (const offer of offers) {
-			const why = await this.rejectReason(offer);
+			const why =
+				this.holdCargoJobs && (this.isSmuggling(offer) || offer.provided_items)
+					? "shipyard trip first"
+					: await this.rejectReason(offer);
 			if (why) skipped.add(why);
 			else doable.push({ offer, score: await this.score(offer, route) });
 		}
@@ -1426,6 +1473,7 @@ export class MissionBot {
 			missions = await desk.missions();
 		// Before taking jobs: a bigger hold takes more of them.
 		if (await this.refit(missions.active)) return true;
+		if (await this.shipyardTrip(missions.active)) return true;
 		if (await this.fillSlots(missions)) missions = await desk.missions();
 		if (await this.vet(missions.active)) missions = await desk.missions();
 		if (this.smuggler) await this.repayFixer();
@@ -1475,7 +1523,6 @@ export class MissionBot {
 		}
 
 		if (!this.takeJobs()) return true;
-		if (await this.shipyardTrip(missions.active)) return true;
 
 		// Nothing to do here: look at another board, else wait for this one.
 		// After a full tour of empty boards, new ground comes first: chart the

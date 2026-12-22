@@ -250,9 +250,10 @@ station, keeping `missionFloat` (10,000cr) as working capital:
   goal. Survey scanners stay.
 - **Hulls**: bare hulls of its empire with at least as big a hold, for at most `missionHullShare` (half)
   of its credits. If a much better one is a single Piloting level away it
-  saves up for that instead. A finished hull is fetched when it is near, or
-  when there is no mission to fly for; then it also visits its empire's
-  capital shipyard every `shipyardTripMs` (12h) when a better hull exists.
+  saves up for that instead. A finished hull is fetched, and its empire's
+  capital shipyard visited every `shipyardTripMs` (12h) when a better hull
+  seems affordable, also with missions under way: not if one would expire
+  meanwhile, and only after finishing any smuggling or courier jobs.
   A hull must have room for a fitted survey scanner (and a miner's laser).
   No modules are bought while a hull is on order. Cargo is stored during the
   switch and taken aboard again. Nothing is bought

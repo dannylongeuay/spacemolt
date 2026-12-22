@@ -414,10 +414,26 @@ export class MissionHulls implements HullPlan {
 			.sort((a, b) => b.extra - a.extra);
 	}
 
-	/** Is any class it can fly worth a trip to a shipyard? */
+	/** The least a class should cost, by its materials (0 if unknown). */
+	private leastPrice(cls: ShipClassStats): number {
+		const materials = (cls.build_materials ?? []).reduce((n, b) => {
+			const item = this.catalog.item(b.item_id) as
+				| { base_value?: number }
+				| undefined;
+			return n + (item?.base_value ?? 0) * b.quantity;
+		}, 0);
+		return materials * config.hullPriceFactor;
+	}
+
+	/** Is any class it can fly, and may afford, worth a trip to a shipyard? */
 	wanted(): boolean {
 		const current = this.classOf(this.account.ship?.class_id);
-		return !!current && this.better(current).length > 0;
+		if (!current) return false;
+		const budget = this.budget();
+		return this.better(current).some((o) => {
+			const price = this.leastPrice(o.cls);
+			return price <= budget && net(o.extra, price) > 0;
+		});
 	}
 
 	async choose(

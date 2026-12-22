@@ -158,7 +158,10 @@ export class Pilot {
 	async dockNearest(): Promise<boolean> {
 		if (this.dockedBase) return true;
 		const here = this.here;
-		if (here && !this.memory.system(here))
+		// Restarted mid-jump: the ship is nowhere yet. The player loop waits a
+		// moment for this one, instead of a step finding no station near "".
+		if (!here) throw new Error("no_current_system: ship not placed yet");
+		if (!this.memory.system(here))
 			await chartCurrentSystem(this.account, this.memory);
 		const station = this.nearestStation();
 		if (!station) return false;

@@ -98,6 +98,15 @@ from a board this run (storyline jobs accepted as "next in chain", or ones
 held over from an earlier run) are checked once against the board rules and
 dropped if it can't do them, so they don't hold a slot forever.
 
+A delivery with goods for several stations is handed in at the last one:
+at each earlier stop its goods are left in that station's storage, which the
+server counts. In a mission with sequential objectives only the first open
+one is flown for. As a safety net, a mission that sends the ship to the same
+stop `maxFruitlessTrips` (3) times without getting any further is abandoned
+(a smuggling job is only left out until it advances, since its cargo would
+become debt). A system is re-charted on arrival when the station the bot came
+for isn't known to be there, so mobile stations are found where they moved.
+
 Wealth widens the range (`wealthRange`): +2 jumps from 25k credits, +4 from
 100k, on top of `maxJumps` and reach (not while bootstrapping).
 
@@ -295,7 +304,9 @@ For a `miner` profile:
    to a station, times the value of the ore mix actually mined there, minus
    ores the fitted filters reject. Ore is priced at the best bid seen at a
    station in range (`sellBidsMaxAgeMs`); ore none of those markets bids for
-   is worth `unbidValueShare` (20%) of its last price, so it mines what sells. It
+   is worth nothing to a miner, so it leaves that ore alone (and waits docked
+   if there is no other) unless a mining contract wants it; to a bootstrapping
+   player it is worth `unbidValueShare` (20%) of its last price. It
    charts unknown systems and belts as it goes. Without a survey scanner, ore
    is only visible on arrival. What it learns is persisted when a database is
    configured (see [State](#state)); otherwise it re-charts after a restart.

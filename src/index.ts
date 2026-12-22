@@ -170,7 +170,11 @@ for (const account of accounts) {
 				: 0,
 	});
 	// A miner hauls the ore it stored to stations that start bidding for it.
-	if (role === miner) miner.hauler = trader;
+	if (role === miner) {
+		miner.hauler = trader;
+		// Ore nobody in range bids for only fills storage and burns fuel.
+		miner.bidsOnly = () => true;
+	}
 	let surveyedAt = 0;
 	const trading = () =>
 		!!trader.plan || (fallbackKind === "trading" && Date.now() < fallbackUntil);

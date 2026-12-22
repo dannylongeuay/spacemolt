@@ -59,8 +59,9 @@ export class MinerBot {
 	/** Mining contracts taken from mission boards. */
 	readonly contracts: MiningContracts;
 	/**
-	 * Value ore nobody in range bids for at nothing, so only ore that sells is
-	 * mined (fallback mining: see index.ts).
+	 * Value ore nobody in range bids for at nothing, so only ore that sells
+	 * (or that an open contract wants) is mined: miners and fallback mining,
+	 * see index.ts.
 	 */
 	bidsOnly: () => boolean = () => false;
 	/** Hauls stored ore to stations that bid for it (miners; see index.ts). */
@@ -474,6 +475,22 @@ export class MinerBot {
 	}
 
 	/**
+	 * Is any ore left at the current belt worth something: a bid in range or
+	 * an open contract? Always true unless `bidsOnly`. Goes by the deposits
+	 * in view, not the ore mix mined before, which misses new deposits.
+	 */
+	private oreWanted(): boolean {
+		if (!this.bidsOnly()) return true;
+		const { filters } = this.economy.fitOf(this.account, 0);
+		return (this.account.location?.resources ?? []).some(
+			(r) =>
+				(r.remaining === -1 || (r.remaining ?? 0) > 0) &&
+				!filters.has(r.item_id) &&
+				this.economy.price(r.item_id) + this.contracts.bonus(r.item_id) > 0,
+		);
+	}
+
+	/**
 	 * Does a station in range bid for ore at a belt in range? Undefined when
 	 * no market in range was read lately (no judgement).
 	 */
@@ -552,7 +569,11 @@ export class MinerBot {
 				const hasOre = (this.account.location?.resources ?? []).some(
 					(r) => r.remaining === -1 || (r.remaining ?? 0) > 0,
 				);
-				if (hasOre) await this.mineHere();
+				if (hasOre && !this.oreWanted()) {
+					// Seen now, so it isn't checked again for `staleAfterMs`.
+					log.info(`no buyers in range for the ore at ${target.poi.name}`);
+					this.reach.idle();
+				} else if (hasOre) await this.mineHere();
 				else {
 					log.info(`${target.poi.name} is depleted`);
 					this.memory.markExhausted(target.poi.id);

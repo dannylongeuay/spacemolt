@@ -18,6 +18,7 @@ import {
 	dockAt,
 	goToPoi,
 	goToSystem,
+	PoiGoneError,
 	systemEmpire,
 } from "./nav.ts";
 import type { Pilot } from "./pilot.ts";
@@ -50,6 +51,12 @@ const EXPLORE_OBJECTIVE = /visit|dock_at_base|survey_system/;
 interface Destination {
 	systemId?: string;
 	baseId?: string;
+}
+
+/** The next stop, and the mission it is for. */
+interface Pick {
+	dest: Destination;
+	mission: Active;
 }
 
 /**
@@ -99,6 +106,21 @@ export class MissionBot {
 	 * objectives were complete then. Skipped until that number changes.
 	 */
 	private readonly stalled = new Map<string, number>();
+	/**
+	 * Deliveries whose goods wait in storage at their target station, by
+	 * "mission:objective index" (see `stage`).
+	 */
+	private readonly staged = new Set<string>();
+	/**
+	 * Trips per "mission>stop" since the mission last got further (see
+	 * `pickDestination`).
+	 */
+	private readonly trips = new Map<string, { progress: number; n: number }>();
+	/**
+	 * Missions going nowhere that can't be abandoned (courier runs), by the
+	 * progress they were left at: not flown for until that changes.
+	 */
+	private readonly parked = new Map<string, number>();
 	/** Active missions already checked against the board rules this run. */
 	private readonly vetted = new Set<string>();
 	/**
@@ -473,7 +495,10 @@ export class MissionBot {
 		// Goods aboard count toward one mission only (see stockUp).
 		const used = new Map<string, number>();
 		for (const m of active) {
-			const open = (m.objectives ?? []).filter((o) => !o.completed);
+			// Goods already left in storage at their target count as delivered.
+			const open = (m.objectives ?? []).filter(
+				(o, i) => !o.completed && !this.staged.has(`${m.mission_id}:${i}`),
+			);
 			const ready =
 				m.percent_complete >= 100 ||
 				open.every(
@@ -499,6 +524,45 @@ export class MissionBot {
 				await this.accept(r.chain_next, "next in chain");
 		}
 		return done;
+	}
+
+	/**
+	 * Deliveries to several stations: the server takes a mission only when
+	 * all of it is there, but counts goods in storage at each target station.
+	 * So leave this station's goods in its storage, and hand the mission in at
+	 * the last stop. Smuggling jobs are left alone (lost cargo is debt).
+	 */
+	private async stage(active: Active[]): Promise<void> {
+		const here = this.dockedBase;
+		if (!here) return;
+		for (const m of active) {
+			if (this.couriers.has(m.mission_id) || this.isSmuggling(m)) continue;
+			const objs = m.objectives ?? [];
+			const waiting = (i: number) =>
+				!objs[i]?.completed && !this.staged.has(`${m.mission_id}:${i}`);
+			const elsewhere = objs.some(
+				(o, i) =>
+					waiting(i) && o.item_id && o.target_base && o.target_base !== here,
+			);
+			if (!elsewhere) continue;
+			for (const [i, o] of objs.entries()) {
+				if (!waiting(i) || !o.item_id || o.target_base !== here) continue;
+				const quantity = o.required - o.current;
+				if (quantity <= 0 || this.pilot.inCargo(o.item_id) < quantity) continue;
+				try {
+					await this.account.commands.spacemolt_storage.deposit({
+						item_id: o.item_id,
+						quantity,
+					});
+					this.staged.add(`${m.mission_id}:${i}`);
+					log.info(
+						`left ${quantity} ${o.item_id} in storage at ${this.stationName(here)} for "${m.title}"; other stops remain`,
+					);
+				} catch (err) {
+					log.info(`storing ${o.item_id} for "${m.title}": ${errMsg(err)}`);
+				}
+			}
+		}
 	}
 
 	/**
@@ -617,11 +681,11 @@ export class MissionBot {
 		const visits = missions.active.filter(
 			(m) => this.isStarterJob(m) && !this.isMarketJob(m),
 		);
-		const dest = await this.nextDestination(visits);
-		this.starterPending = !!dest;
-		if (!dest) return false;
-		log.info(`starter job: heading to ${this.describe(dest)}`);
-		await this.goTo(dest);
+		const pick = await this.pickDestination(visits);
+		this.starterPending = !!pick;
+		if (!pick) return false;
+		log.info(`starter job: heading to ${this.describe(pick.dest)}`);
+		await this.flyTo(pick);
 		return true;
 	}
 
@@ -686,9 +750,10 @@ export class MissionBot {
 		// must not both count the same units.
 		const used = new Map<string, number>();
 		for (const m of active) {
-			for (const o of m.objectives ?? []) {
+			for (const [i, o] of (m.objectives ?? []).entries()) {
 				// Only deliveries (goods to a station) are bought for.
 				if (o.completed || !o.item_id || !o.target_base) continue;
+				if (this.staged.has(`${m.mission_id}:${i}`)) continue;
 				const want = o.required - o.current;
 				const aboard = Math.min(
 					want,
@@ -995,16 +1060,94 @@ export class MissionBot {
 		return dropped;
 	}
 
+	/** How far a mission has got: only ever grows while it advances. */
+	private progressOf(m: Active): number {
+		return (m.objectives ?? []).reduce(
+			(n, o, i) =>
+				n +
+				o.current +
+				(o.completed ? 1 : 0) +
+				(this.staged.has(`${m.mission_id}:${i}`) ? 1 : 0),
+			0,
+		);
+	}
+
+	private tripKey(p: Pick): string {
+		return `${p.mission.mission_id}>${p.dest.baseId ?? p.dest.systemId}`;
+	}
+
+	/**
+	 * Where to fly next. A mission that would go to the same stop again after
+	 * `maxFruitlessTrips` trips there without getting any further is dropped
+	 * (a smuggling job is only left out, its cargo would become debt), so no
+	 * misread objective keeps the ship flying in circles.
+	 */
+	private async pickDestination(active: Active[]): Promise<Pick | undefined> {
+		let left = active;
+		for (;;) {
+			const pick = await this.nextDestination(left);
+			if (!pick) return undefined;
+			const m = pick.mission;
+			const trips = this.trips.get(this.tripKey(pick));
+			if (
+				!trips ||
+				trips.progress !== this.progressOf(m) ||
+				trips.n < config.maxFruitlessTrips
+			)
+				return pick;
+			const why = `no progress after ${trips.n} trips to ${this.describe(pick.dest)}`;
+			if (this.couriers.has(m.mission_id) || this.isSmuggling(m)) {
+				log.warn(`leaving "${m.title}" for now: ${why}`);
+				this.parked.set(m.mission_id, this.progressOf(m));
+			} else {
+				this.skip.add(skipKey(m));
+				await this.desk.abandon(m, why);
+			}
+			left = left.filter((x) => x !== m);
+		}
+	}
+
+	/** Fly to a picked stop and count the trip (also if the stop has moved). */
+	private async flyTo(pick: Pick): Promise<void> {
+		const key = this.tripKey(pick);
+		const progress = this.progressOf(pick.mission);
+		const count = () => {
+			const t = this.trips.get(key);
+			this.trips.set(key, {
+				progress,
+				n: t?.progress === progress ? t.n + 1 : 1,
+			});
+		};
+		try {
+			await this.goTo(pick.dest);
+		} catch (err) {
+			// Other errors (a lost connection, say) aren't the mission's fault.
+			if (err instanceof PoiGoneError) count();
+			throw err;
+		}
+		count();
+	}
+
 	/** The nearest unfinished objective's destination. */
-	private async nextDestination(
-		active: Active[],
-	): Promise<Destination | undefined> {
-		let best: { dest: Destination; n: number } | undefined;
+	private async nextDestination(active: Active[]): Promise<Pick | undefined> {
+		let best: (Pick & { n: number }) | undefined;
 		for (const m of active) {
+			if (this.parked.get(m.mission_id) === this.progressOf(m)) continue;
 			const objs = m.objectives ?? [];
 			const done = objs.filter((o) => o.completed).length;
 			for (const [i, o] of objs.entries()) {
 				if (o.completed) continue;
+				if (this.staged.has(`${m.mission_id}:${i}`)) continue;
+				// In a sequential mission only the first open objective counts
+				// (goods left in storage count as delivered).
+				if (
+					m.sequential_objectives &&
+					objs.some(
+						(p, j) =>
+							j < i && !p.completed && !this.staged.has(`${m.mission_id}:${j}`),
+					)
+				)
+					break;
 				const dest = this.destOf(o);
 				if (!dest.systemId) continue;
 				const key = `${m.mission_id}:${i}`;
@@ -1032,17 +1175,18 @@ export class MissionBot {
 							systemId: src.poi.systemId,
 							baseId: src.poi.baseId,
 						};
-						if (n !== null && (!best || n < best.n)) best = { dest: pickup, n };
+						if (n !== null && (!best || n < best.n))
+							best = { dest: pickup, mission: m, n };
 						continue;
 					}
 				}
 				const n = (await this.jumps(dest.systemId)) ?? Number.POSITIVE_INFINITY;
 				// Already docked at a delivery's station: nothing more to fly to.
 				if (dest.baseId && dest.baseId === this.dockedBase) continue;
-				if (!best || n < best.n) best = { dest, n };
+				if (!best || n < best.n) best = { dest, mission: m, n };
 			}
 		}
-		return best?.dest;
+		return best;
 	}
 
 	/** Fly to a destination and dock at its station (or any station there). */
@@ -1052,13 +1196,24 @@ export class MissionBot {
 			if (this.dockedBase) await this.pilot.s.undock();
 			await goToSystem(this.account, this.memory, dest.systemId);
 		}
-		if (this.here && !this.memory.system(this.here))
+		// Also re-chart when the station it came for isn't known to be here:
+		// mobile stations move, and the chart may still show the old place.
+		if (
+			this.here &&
+			(!this.memory.system(this.here) ||
+				(dest.baseId &&
+					this.memory.stationOfBase(dest.baseId)?.systemId !== this.here))
+		)
 			await chartCurrentSystem(this.account, this.memory);
 		const station =
 			(dest.baseId && this.memory.stationOfBase(dest.baseId)) ||
 			this.memory.stationsIn(dest.systemId)[0];
 		if (!station) {
-			log.info(`no station in ${dest.systemId}; objective reached in space`);
+			log.info(
+				dest.baseId
+					? `${this.stationName(dest.baseId)} isn't in ${dest.systemId}`
+					: `no station in ${dest.systemId}; objective reached in space`,
+			);
 			return;
 		}
 		if (this.dockedBase === station.baseId) return;
@@ -1131,17 +1286,20 @@ export class MissionBot {
 		// hand in whatever those goods completed.
 		await this.stockUp(missions.active);
 		await this.marketPractice(missions.active);
+		await this.stage(missions.active);
 		missions = await desk.missions();
 		if (await this.turnIn(missions.active)) missions = await desk.missions();
 
-		const dest = await this.nextDestination(missions.active);
-		if (dest) {
+		const pick = await this.pickDestination(missions.active);
+		if (pick) {
 			log.info(
-				`heading to ${this.describe(dest)} (${missions.active.length}/${missions.max_missions} missions)`,
+				`heading to ${this.describe(pick.dest)} (${missions.active.length}/${missions.max_missions} missions)`,
 			);
-			await this.goTo(dest);
+			await this.flyTo(pick);
 			return true;
 		}
+		// pickDestination may have dropped some.
+		missions = await desk.missions();
 		if (missions.active.length) {
 			// Unfinished objectives with nowhere known to go: try handing the
 			// mission in here, and drop it only if the server refuses. Missions

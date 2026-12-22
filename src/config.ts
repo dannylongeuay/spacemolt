@@ -32,9 +32,10 @@ export const config = {
 	sellBidsMaxAgeMs: 3 * 60 * 60 * 1000,
 	sellJumpCost: 100,
 	/**
-	 * Miners value ore at the best bid seen at stations in range; ore nobody
-	 * there bids for (when their markets were read lately) is worth this
-	 * share of its last price.
+	 * Ore is valued at the best bid seen at stations in range; to a
+	 * bootstrapping player, ore nobody there bids for (when their markets were
+	 * read lately) is worth this share of its last price. To miners and in
+	 * fallback mining it is worth nothing.
 	 */
 	unbidValueShare: 0.2,
 
@@ -181,6 +182,11 @@ export const config = {
 	 */
 	bidFloorShare: 0.25,
 	bidFloorValue: 50,
+	/**
+	 * Mission runner: drop a mission after this many trips to the same stop
+	 * without it getting any further.
+	 */
+	maxFruitlessTrips: 3,
 	/** Mission runner: skip missions paying less than this many credits. */
 	missionMinCredits: 200,
 	/**

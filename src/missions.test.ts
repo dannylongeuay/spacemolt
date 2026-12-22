@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { Account } from "@spacemolt/lib";
+import { MinerBot } from "./bot.ts";
 import type { Active } from "./desk.ts";
 import { Memory, World } from "./memory.ts";
 import { MissionBot } from "./missions.ts";
@@ -166,6 +167,264 @@ describe("mission loop", () => {
 		expect(w.fallbacks()).toBeGreaterThan(0);
 		expect(bounces(w.visits)).toBeLessThanOrEqual(1);
 		expect(w.visits.length).toBeLessThanOrEqual(3);
+	});
+
+	/** A mission with the given objectives (defaults filled in). */
+	const mission = (
+		objectives: Record<string, unknown>[],
+		more: Record<string, unknown> = {},
+	): Active =>
+		({
+			mission_id: "m1",
+			template_id: "t1",
+			title: "Job",
+			type: "delivery",
+			percent_complete: 0,
+			rewards: { credits: 4000 },
+			objectives: objectives.map((o) => ({
+				completed: false,
+				current: 0,
+				required: 1,
+				type: "dock_at_base",
+				...o,
+			})),
+			...more,
+		}) as unknown as Active;
+
+	/** Two deliveries, one per station, with the goods for both aboard. */
+	function splitDelivery(more: Record<string, unknown> = {}) {
+		const w = fakeWorld([
+			mission(
+				[
+					{
+						type: "deliver_item",
+						item_id: "copper_wiring",
+						required: 8,
+						system_id: "a",
+						target_base: "base_a",
+						in_cargo: 8,
+					},
+					{
+						type: "deliver_item",
+						item_id: "nickel_ore",
+						required: 10,
+						system_id: "b",
+						target_base: "base_b",
+						in_cargo: 10,
+					},
+				],
+				more,
+			),
+		]);
+		const account = w.pilot.account as unknown as {
+			cargo: { item_id: string; quantity: number }[];
+		};
+		account.cargo = [
+			{ item_id: "copper_wiring", quantity: 8 },
+			{ item_id: "nickel_ore", quantity: 10 },
+		];
+		const stored: string[] = [];
+		w.handlers.deposit = (args) => {
+			const { item_id } = args as { item_id: string };
+			stored.push(`${item_id}@${w.pilot.dockedBase}`);
+			account.cargo = account.cargo.filter((c) => c.item_id !== item_id);
+			return { structuredContent: {} };
+		};
+		return { w, stored };
+	}
+
+	test.each([
+		["independent", false],
+		["sequential", true],
+	])(
+		"%s deliveries to two stations: stores one, hands in at the other",
+		async (_, sequential_objectives) => {
+			const { w, stored } = splitDelivery({ sequential_objectives });
+			const handIns: (string | undefined)[] = [];
+			w.handlers.complete_mission = () => {
+				handIns.push(w.pilot.dockedBase);
+				w.handlers.get_active_missions = () => ({
+					structuredContent: { missions: { active: [], max_missions: 5 } },
+				});
+				return { delta: { details: { credits_earned: 4000 } } };
+			};
+			for (let i = 0; i < 2; i++) await w.bot.tryStep();
+			expect(stored).toEqual(["copper_wiring@base_a"]);
+			expect(handIns).toEqual(["base_b"]);
+			expect(w.calls.filter((c) => c.endsWith(".abandon_mission"))).toEqual([]);
+		},
+	);
+
+	test("deliveries the server never takes are dropped, not flown forever", async () => {
+		const { w } = splitDelivery();
+		w.handlers.complete_mission = () => {
+			throw new Error("objectives not complete");
+		};
+		for (let i = 0; i < 12; i++) await w.bot.tryStep();
+		expect(w.calls.filter((c) => c.endsWith(".abandon_mission"))).toHaveLength(
+			1,
+		);
+		expect(w.visits.length).toBeLessThanOrEqual(4);
+	});
+
+	test("a stop that never counts is dropped after maxFruitlessTrips", async () => {
+		// Visits of systems (no station): nothing marks them as stalled.
+		const w = fakeWorld([
+			mission([{ type: "visit_system", system_id: "b" }], {
+				type: "exploration",
+			}),
+		]);
+		for (let i = 0; i < 20; i++) {
+			await w.bot.tryStep();
+			(w.pilot.account as { location: unknown }).location = {
+				system_id: "a",
+				docked_at: "base_a",
+				poi_id: "st_a",
+			};
+		}
+		expect(w.calls.filter((c) => c.endsWith(".abandon_mission"))).toHaveLength(
+			1,
+		);
+	});
+
+	test("a smuggling job without progress is left out, not abandoned", async () => {
+		const w = fakeWorld([
+			mission([{ type: "visit_system", system_id: "c" }], {
+				type: "smuggling",
+			}),
+		]);
+		for (let i = 0; i < 20; i++) {
+			await w.bot.tryStep();
+			(w.pilot.account as { location: unknown }).location = {
+				system_id: "a",
+				docked_at: "base_a",
+				poi_id: "st_a",
+			};
+		}
+		expect(w.calls.filter((c) => c.endsWith(".abandon_mission"))).toEqual([]);
+		expect(w.visits.filter((v) => v === "c")).toHaveLength(3);
+	});
+
+	test("sequential objectives: flies to the first open one, not the nearest", async () => {
+		const w = fakeWorld([
+			mission(
+				[
+					{ system_id: "b", target_base: "base_b" },
+					{ system_id: "a", target_base: "base_a" },
+				],
+				{ type: "exploration", sequential_objectives: true },
+			),
+		]);
+		await w.bot.tryStep();
+		expect(w.visits).toEqual(["b"]);
+	});
+});
+
+describe("mobile stations", () => {
+	test("re-charts the system when the station it came for isn't known there", async () => {
+		const w = fakeWorld();
+		const world = w.world;
+		// Charted at b; the server says it is at a now.
+		const moved = {
+			id: "mobile",
+			type: "station",
+			name: "Mobile Capital",
+			baseId: "base_m",
+		};
+		world.recordSystem(
+			{ id: "b", connections: ["a"], pois: [], chartedAt: 0 },
+			[{ ...moved, systemId: "b" }],
+		);
+		w.handlers.get_system = () => ({
+			structuredContent: {
+				kind: "normal",
+				system: {
+					id: "a",
+					name: "A",
+					pois: [
+						{
+							id: "mobile",
+							type: "station",
+							name: "Mobile Capital",
+							has_base: true,
+							base_id: "base_m",
+						},
+					],
+				},
+			},
+		});
+		const account = w.pilot.account as unknown as {
+			location: Record<string, unknown>;
+		};
+		account.location = { system_id: "a", poi_id: "st_a", connections: ["b"] };
+		// The real goTo (fakeWorld replaces it with a teleport).
+		const goTo = (
+			MissionBot.prototype as unknown as {
+				goTo: (d: { systemId: string; baseId: string }) => Promise<void>;
+			}
+		).goTo;
+		await goTo.call(w.bot, { systemId: "a", baseId: "base_m" });
+		expect(w.memory.stationOfBase("base_m")?.systemId).toBe("a");
+		expect(w.calls).toContain("spacemolt.travel");
+		expect(w.calls).toContain("spacemolt.dock");
+		expect(w.calls).not.toContain("spacemolt.jump");
+	});
+});
+
+describe("miner", () => {
+	/** A belt with iron at system a; station a's market bids `bid` for it. */
+	function miner(bid: number) {
+		const w = fakeWorld();
+		w.world.recordSystem(
+			{
+				id: "a",
+				connections: ["b"],
+				pois: [],
+				chartedAt: Date.now(),
+				empire: "solarian",
+			},
+			[{ id: "belt", systemId: "a", type: "asteroid_belt", name: "Belt" }],
+		);
+		w.world.recordMarket("base_a", [
+			{ itemId: "iron_ore", ask: 5, askQty: 10, bid, bidQty: bid ? 100 : 0 },
+			{ itemId: "gold_ore", ask: 0, askQty: 0, bid: 9, bidQty: 5 },
+		]);
+		const account = w.pilot.account as unknown as {
+			location: Record<string, unknown>;
+			state: unknown;
+		};
+		account.location = {
+			system_id: "a",
+			poi_id: "belt",
+			resources: [{ item_id: "iron_ore", richness: 50, remaining: 1000 }],
+		};
+		account.state = { modules: [{ module_id: "x", type_id: "laser" }] };
+		(w.pilot.catalog as unknown as { item: unknown }).item = (id: string) =>
+			id === "laser"
+				? { id, slot: "utility", type: "mining", mining_power: 5 }
+				: undefined;
+		const bot = new MinerBot(w.pilot);
+		// The fake's signal is aborted, so the real mining loop would not run.
+		let mined = 0;
+		(bot as unknown as { mineHere: () => Promise<void> }).mineHere =
+			async () => {
+				mined++;
+			};
+		bot.bidsOnly = () => true;
+		bot.tourBoards = () => false;
+		return { bot, mined: () => mined };
+	}
+
+	test("leaves ore nobody in range bids for", async () => {
+		const m = miner(0);
+		await m.bot.step();
+		expect(m.mined()).toBe(0);
+	});
+
+	test("mines ore with a buyer", async () => {
+		const m = miner(4);
+		await m.bot.step();
+		expect(m.mined()).toBe(1);
 	});
 });
 

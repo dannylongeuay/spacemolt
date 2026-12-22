@@ -163,6 +163,9 @@ async function alreadyThere(account: Account, err: unknown): Promise<boolean> {
 	return true;
 }
 
+/** A POI wasn't where it was charted (a mobile station that moved on). */
+export class PoiGoneError extends Error {}
+
 /** Travel to a POI (jumping systems first when needed). */
 export async function goToPoi(
 	account: Account,
@@ -184,7 +187,7 @@ export async function goToPoi(
 		if ((err as { code?: string }).code === "invalid_poi") {
 			memory.markGone(poiId, config.poiGoneMs);
 			const msg = errMsg(err);
-			throw new Error(
+			throw new PoiGoneError(
 				`${poi?.name ?? poiId} isn't here (${msg}); leaving it out for now`,
 			);
 		}

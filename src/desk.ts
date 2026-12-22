@@ -35,6 +35,8 @@ export interface Active {
 	expires_in_ticks?: number;
 	no_expiry?: boolean;
 	issuing_base_id?: string;
+	/** Only the first incomplete objective advances. */
+	sequential_objectives?: boolean;
 	rewards: { credits: number };
 	objectives?: Objective[];
 }

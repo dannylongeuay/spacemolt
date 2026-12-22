@@ -688,6 +688,28 @@ export class MissionBot {
 	}
 
 	/**
+	 * With no mission to fly for: go back to the yard that lacks parts for its
+	 * hull and get them there (see `refit`), instead of touring boards ever
+	 * farther away. Returns whether it flew there.
+	 */
+	private async helpOrder(active: Active[]): Promise<boolean> {
+		if (!this.shipyard.ordered) return false;
+		if ((this.account.credits ?? 0) <= this.upgradeReserve) return false;
+		if (active.some((m) => this.isSmuggling(m))) return false;
+		const yard = this.orders.worthReturning();
+		if (!yard) return false;
+		const n = await this.jumps(yard.systemId);
+		if (n === null || n > config.shipyardTripJumps) return false;
+		this.orders.returning();
+		if (yard.baseId) this.refitAt.delete(yard.baseId);
+		log.info(
+			`no mission to fly for; helping the ship order at ${yard.name}, ${n} jump(s) away`,
+		);
+		await this.goTo({ systemId: yard.systemId, baseId: yard.baseId });
+		return true;
+	}
+
+	/**
 	 * Fetch a finished hull, or visit the empire's shipyard when it could
 	 * afford a better one, even with missions under way: a bigger, faster ship
 	 * pays for the detour. Not when one of them would expire meanwhile, and
@@ -1532,6 +1554,7 @@ export class MissionBot {
 		}
 
 		if (!this.takeJobs()) return true;
+		if (await this.helpOrder(missions.active)) return true;
 
 		// Nothing to do here: look at another board, else wait for this one.
 		// After a full tour of empty boards, new ground comes first: chart the

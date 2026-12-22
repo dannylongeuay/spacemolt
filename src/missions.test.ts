@@ -694,6 +694,41 @@ describe("shipyard trip", () => {
 	});
 });
 
+test("idle with a ship order lacking parts: goes to the yard, not on tour", async () => {
+	const w = fakeWorld();
+	w.handlers.commission_status = () => ({
+		structuredContent: {
+			commissions: [
+				{
+					commission_id: "c1",
+					ship_class_id: "prayer",
+					status: "sourcing",
+					base_id: "base_b",
+					created_at: new Date(Date.now() - 3_600_000).toISOString(),
+					credits_paid: 4000,
+					materials_to_source: [{ item_id: "tank", quantity: 3 }],
+				},
+			],
+		},
+	});
+	Object.assign(w.pilot.catalog, { item: () => ({ base_value: 100 }) });
+	// Not sold where it is, only at the yard.
+	w.memory.recordMarket("base_b", [
+		{ itemId: "tank", ask: 200, askQty: 9, bid: 0, bidQty: 0 },
+	]);
+	const orders = (w.bot as unknown as { orders: { returning: () => void } })
+		.orders;
+	let returned = 0;
+	const returning = orders.returning.bind(orders);
+	orders.returning = () => {
+		returned++;
+		returning();
+	};
+	await w.bot.tryStep();
+	expect(w.visits).toEqual(["b"]);
+	expect(returned).toBe(1);
+});
+
 describe("navigation", () => {
 	test("restarted mid-jump: waits to be placed, not for a station", async () => {
 		const w = fakeWorld();

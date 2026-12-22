@@ -39,6 +39,10 @@ export interface OrderOptions {
  * in the end are refunded), and cancel an order that gets nowhere.
  */
 export class ShipOrders {
+	/** The order as last seen, while it lacks parts. */
+	private open?: Order;
+	/** When it last went back to the yard to help. */
+	private returnedAt = 0;
 	/** Parts aboard bought for the order, by item. */
 	private readonly parts = new Map<string, number>();
 	/** "order:station" flown to for parts already. */
@@ -65,16 +69,60 @@ export class ShipOrders {
 		return at !== undefined && Date.now() - at < config.orderRetryMs;
 	}
 
+	/** Time since it was ordered. */
+	private ageOf(order: Order): number {
+		const created = Date.parse(order.created_at ?? "");
+		return Number.isNaN(created) ? 0 : Date.now() - created;
+	}
+
+	/**
+	 * For a player with nothing better to do: the yard, if the order waits for
+	 * a part that was lately on sale there or nearby. At most every
+	 * `orderReturnMs`, counted from `returning`.
+	 */
+	worthReturning(): PoiInfo | undefined {
+		const order = this.open;
+		if (!order?.base_id || !this.buying) return;
+		if (Date.now() - this.returnedAt < config.orderReturnMs) return;
+		if (this.ageOf(order) < config.orderPartsAfterMs) return;
+		if (this.account.location?.docked_at === order.base_id) return;
+		const yard = this.memory.stationOfBase(order.base_id);
+		if (!yard) return;
+		const allowance = this.allowance(order);
+		const near = this.memory.distances(yard.systemId, config.refitTripJumps);
+		const sold = this.memory.pois().some((p) => {
+			if (!p.baseId || !near.has(p.systemId)) return false;
+			if (!this.memory.canDock(p.baseId)) return false;
+			const market = this.memory.market(p.baseId, config.orderMarketAgeMs);
+			return (order.materials_to_source ?? []).some(({ item_id }) => {
+				const q = market?.get(item_id);
+				return (
+					!!q &&
+					q.ask > 0 &&
+					q.askQty > 0 &&
+					q.ask <= Math.min(this.maxPrice(item_id), allowance)
+				);
+			});
+		});
+		return sold ? yard : undefined;
+	}
+
+	/** It sets off for the yard (see `worthReturning`). */
+	returning(): void {
+		this.returnedAt = Date.now();
+	}
+
 	async tend(order: Order): Promise<OrderReport> {
+		this.open = undefined;
 		if (!/sourc/i.test(order.status)) {
 			this.parts.clear();
 			return {};
 		}
-		const created = Date.parse(order.created_at ?? "");
-		const age = Number.isNaN(created) ? 0 : Date.now() - created;
+		const age = this.ageOf(order);
 		const dragging = age >= config.orderDragMs;
 		if (this.stalledFor(order) >= config.orderStallMs)
 			if (await this.cancel(order)) return { cancelled: true };
+		this.open = order;
 		if (!this.buying || age < config.orderPartsAfterMs) return { dragging };
 		return { dragging, stop: await this.supply(order) };
 	}

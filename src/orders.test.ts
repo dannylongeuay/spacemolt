@@ -143,6 +143,40 @@ test("buys nothing far from the yard", async () => {
 	expect(s.calls).toEqual([]);
 });
 
+test("worth returning only while a missing part is on sale near the yard", async () => {
+	const s = setup({});
+	const quote = (ask: number) => [
+		{ itemId: "tank", ask, askQty: 9, bid: 0, bidQty: 0 },
+	];
+	s.dock(s.at.far);
+	expect(s.orders.worthReturning()).toBeUndefined();
+	await s.orders.tend(s.order());
+	expect(s.orders.worthReturning()).toBeUndefined();
+	s.memory.recordMarket(s.at.far, quote(200));
+	expect(s.orders.worthReturning()).toBeUndefined();
+	s.memory.recordMarket(s.at.shop, quote(301));
+	expect(s.orders.worthReturning()).toBeUndefined();
+	s.memory.recordMarket(s.at.shop, quote(200));
+	expect(s.orders.worthReturning()?.baseId).toBe(s.at.yard);
+	// Once per trip, and not once it's being built.
+	s.orders.returning();
+	expect(s.orders.worthReturning()).toBeUndefined();
+});
+
+test("doesn't return for a new order or one being built", async () => {
+	const s = setup({});
+	s.memory.recordMarket(s.at.shop, [
+		{ itemId: "tank", ask: 200, askQty: 9, bid: 0, bidQty: 0 },
+	]);
+	s.dock(s.at.far);
+	await s.orders.tend(s.order({ created_at: new Date().toISOString() }));
+	expect(s.orders.worthReturning()).toBeUndefined();
+	await s.orders.tend(s.order());
+	expect(s.orders.worthReturning()).toBeDefined();
+	await s.orders.tend(s.order({ status: "building" }));
+	expect(s.orders.worthReturning()).toBeUndefined();
+});
+
 test("cancels only an order that got nothing for long, then avoids it", async () => {
 	const s = setup({});
 	s.memory.recordBoardRead("order:c1:1", Date.now() - config.orderStallMs - 1);

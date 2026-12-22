@@ -261,7 +261,9 @@ station, keeping `missionFloat` (10,000cr) as working capital:
   there. After `orderPartsAfterMs` (30 min) mission runners buy missing parts
   sold nearby, for at most `orderPartsMarkup` (3) times their catalog value
   and `orderPartsShare` (half) of the ship's price, and bring them to the
-  yard. An order that got no part for `orderStallMs` (12h) is cancelled, and
+  yard. With no mission to fly for, a player far away goes back to help when
+  a missing part was on sale at the yard or nearby in the last day, at most
+  every `orderReturnMs` (6h). An order that got no part for `orderStallMs` (12h) is cancelled, and
   that class isn't ordered again for a week.
 - **Switching**: cargo is stored during the switch and taken aboard again.
   Nothing is bought while a smuggling job is open.

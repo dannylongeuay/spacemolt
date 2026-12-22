@@ -197,6 +197,12 @@ export const config = {
 	orderTripJumps: 8,
 	orderPartsMarkup: 3,
 	orderPartsShare: 0.5,
+	/**
+	 * With no mission to fly for: go back to the yard to help, this often, if
+	 * a missing part was on sale there or nearby at most this long ago.
+	 */
+	orderReturnMs: 6 * 60 * 60 * 1000,
+	orderMarketAgeMs: 24 * 60 * 60 * 1000,
 	/** Still short of parts after this long: buy modules meanwhile. */
 	orderDragMs: 3 * 60 * 60 * 1000,
 	/** No part arrived for this long: cancel, and don't order it again for... */

@@ -187,6 +187,22 @@ export const config = {
 	 */
 	shipyardHoldMs: 2 * 60 * 60 * 1000,
 	/**
+	 * A ship on order (src/orders.ts). The yard gathers materials alone at
+	 * first; then missing parts sold within `refitTripJumps` are bought and
+	 * brought, when the yard is at most `orderTripJumps` away, for at most
+	 * `orderPartsMarkup` times their catalog value and `orderPartsShare` of
+	 * the ship's price in all.
+	 */
+	orderPartsAfterMs: 30 * 60 * 1000,
+	orderTripJumps: 8,
+	orderPartsMarkup: 3,
+	orderPartsShare: 0.5,
+	/** Still short of parts after this long: buy modules meanwhile. */
+	orderDragMs: 3 * 60 * 60 * 1000,
+	/** No part arrived for this long: cancel, and don't order it again for... */
+	orderStallMs: 12 * 60 * 60 * 1000,
+	orderRetryMs: 7 * 24 * 60 * 60 * 1000,
+	/**
 	 * A hull costs at least this many times its materials' catalog value
 	 * (quotes of 2026-12-21: 1.4 to 2.4 times).
 	 */

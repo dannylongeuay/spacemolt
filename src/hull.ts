@@ -3,6 +3,7 @@ import { config } from "./config.ts";
 import type { Economy } from "./economy.ts";
 import { errMsg, log, logChanged } from "./log.ts";
 import type { Memory, PoiInfo } from "./memory.ts";
+import { ShipOrders } from "./orders.ts";
 import type { Catalog } from "./trade.ts";
 import {
 	type FittedModule,
@@ -162,6 +163,8 @@ export class Shipyard {
 		private readonly catalog: Catalog,
 		private readonly memory: Memory,
 		private readonly plan: HullPlan,
+		/** Looks after a hull on order; by default it only cancels stalled ones. */
+		private readonly orders = new ShipOrders(account, catalog, memory),
 	) {}
 
 	private get cmd() {
@@ -176,12 +179,13 @@ export class Shipyard {
 
 	/**
 	 * Handle hull upgrades while docked. Returns a station to go to when a
-	 * finished ship is waiting elsewhere.
+	 * finished ship is waiting elsewhere, or for parts a hull on order lacks.
 	 */
 	async service(): Promise<PoiInfo | undefined> {
 		const here = this.account.location?.docked_at;
 		if (!here) return;
 		this.building = false;
+		this.ordered = false;
 
 		const commissions =
 			(
@@ -234,18 +238,22 @@ export class Shipyard {
 				!/cancel|fail|complete|deliver|claim/i.test(c.status),
 		);
 		if (pending) {
-			this.building = true;
 			logChanged(
 				this.plan.name,
 				`commission ${pending.ship_class_id} at ${pending.base_name ?? pending.base_id}: ${pending.status}${pending.ticks_remaining !== undefined ? `, ${pending.ticks_remaining} ticks left` : ""}`,
 			);
-			return;
+			const report = await this.orders.tend(pending);
+			this.ordered = !report.cancelled;
+			this.building = this.ordered && !report.dragging;
+			return report.stop;
 		}
 
 		await this.maybeCommission(here);
 	}
 
-	/** A hull was on order when last looked (see `service`). */
+	/** A hull was on order when last looked (see `service`)... */
+	ordered = false;
+	/** ...and may be done soon: worth waiting with other upgrades. */
 	building = false;
 
 	/** Ask the plan for a better hull here and commission it. */
@@ -258,11 +266,16 @@ export class Shipyard {
 		if (!current) return;
 		const pick = await this.plan.choose(current);
 		if (!pick) return;
+		if (this.orders.avoid(pick.id)) {
+			log.info(`not ordering ${pick.id}: its last order stalled`);
+			return;
+		}
 		const res = await this.cmd.spacemolt_ship.commission_ship({
 			id: pick.id,
 			bare_hull: true,
 		});
 		this.building = true;
+		this.ordered = true;
 		log.info(
 			`commissioned ${pick.id} (${pick.summary}) for ${res.delta?.details?.credits_paid ?? "?"}cr, status ${res.delta?.details?.status ?? "?"}`,
 		);

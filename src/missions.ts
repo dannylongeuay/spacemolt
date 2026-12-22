@@ -22,6 +22,7 @@ import {
 	PoiGoneError,
 	systemEmpire,
 } from "./nav.ts";
+import { ShipOrders } from "./orders.ts";
 import { MissionHulls, Outfitter } from "./outfit.ts";
 import type { Pilot } from "./pilot.ts";
 import { bootstrapGoal, capitals, type Profile } from "./players.ts";
@@ -152,6 +153,8 @@ export class MissionBot {
 	private readonly outfitter: Outfitter;
 	/** What it looks for in a hull. */
 	private readonly hulls: MissionHulls;
+	/** Parts for a hull on order. */
+	private readonly orders: ShipOrders;
 	/** Hull commissions and swaps. */
 	private readonly shipyard: Shipyard;
 	/** When it last looked for upgrades at each station, by base id. */
@@ -216,12 +219,18 @@ export class MissionBot {
 			},
 			this.profile.role === "miner",
 		);
+		this.orders = new ShipOrders(this.account, this.catalog, this.memory, {
+			budget: () => (this.account.credits ?? 0) - this.upgradeReserve,
+			shops: () => this.moduleShops(),
+		});
 		this.shipyard = new Shipyard(
 			this.account,
 			this.catalog,
 			this.memory,
 			this.hulls,
+			this.orders,
 		);
+		this.hulls.avoid = (id) => this.orders.avoid(id);
 	}
 
 	/** A market-practice job: buy or sell N units of anything here. */
@@ -527,7 +536,7 @@ export class MissionBot {
 
 	/** Sell cargo no active mission needs (e.g. leftovers of dropped ones). */
 	private async sellSpare(missions: Missions): Promise<void> {
-		const keep = new Set<string>();
+		const keep = new Set<string>(this.orders.held());
 		for (const m of missions.active)
 			for (const o of m.objectives ?? []) if (o.item_id) keep.add(o.item_id);
 		const spare = (this.account.cargo ?? []).some(
@@ -689,7 +698,7 @@ export class MissionBot {
 		this.holdCargoJobs = false;
 		if ((this.account.credits ?? 0) <= this.upgradeReserve) return false;
 		if (!this.hullAt) {
-			if (this.shipyard.building || !this.takeJobs()) return false;
+			if (this.shipyard.ordered || !this.takeJobs()) return false;
 			if (Date.now() - this.shipyardTripAt < config.shipyardTripMs)
 				return false;
 		}

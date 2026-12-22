@@ -255,9 +255,16 @@ station, keeping `missionFloat` (10,000cr) as working capital:
   seems affordable, also with missions under way: not if one would expire
   meanwhile, and only after finishing any smuggling or courier jobs.
   A hull must have room for a fitted survey scanner (and a miner's laser).
-  No modules are bought while a hull is on order. Cargo is stored during the
-  switch and taken aboard again. Nothing is bought
-  while a smuggling job is open.
+  No modules are bought while a hull is on order, for up to `orderDragMs`
+  (3h).
+- **Orders** (`src/orders.ts`): a yard can stall on a material nobody sells
+  there. After `orderPartsAfterMs` (30 min) mission runners buy missing parts
+  sold nearby, for at most `orderPartsMarkup` (3) times their catalog value
+  and `orderPartsShare` (half) of the ship's price, and bring them to the
+  yard. An order that got no part for `orderStallMs` (12h) is cancelled, and
+  that class isn't ordered again for a week.
+- **Switching**: cargo is stored during the switch and taken aboard again.
+  Nothing is bought while a smuggling job is open.
 
 ## Trading
 

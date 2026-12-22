@@ -308,6 +308,9 @@ export class MissionHulls implements HullPlan {
 		private readonly keepMining = false,
 	) {}
 
+	/** Classes not to consider: their last order stalled. */
+	avoid: (classId: string) => boolean = () => false;
+
 	/** Everything that comes off; what doesn't fit the new hull is stored. */
 	transferable(): FittedModule[] {
 		return fitted(this.account).filter((m) => !statsOf(this.catalog, m)?.fixed);
@@ -406,6 +409,7 @@ export class MissionHulls implements HullPlan {
 		)
 			.filter(
 				(c) =>
+					!this.avoid(c.id) &&
 					c.cargo_capacity >= Math.max(used, current.cargo_capacity) &&
 					this.rank(c) > this.rank(current),
 			)

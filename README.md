@@ -225,11 +225,36 @@ re-reads boards only every `dryBoardRefreshMs` (45 min) instead of circling
 the same empty ones, and in between mines (and works mining contracts) for
 `fallbackWorkMs` (30 min) at a time instead of waiting. Fallback work is
 **trading** if a run is worth it (see below), else mining. Mining as fallback
-work spends at most `fallbackSpendShare` (5%) of its credits on mining kit,
-never going below the bootstrap goal (so a player short of money spends
-nothing), and skips the miner's tours of other boards for mining contracts:
+work buys no mining kit (mission runners outfit for missions, see below) and
+skips the miner's tours of other boards for mining contracts:
 it just mines, and only ore some station in range bids for (other ore is
 worth nothing to it). With no bid for any ore in range it waits instead.
+
+## Ships and equipment
+
+Every player reinvests what it earns. Miners and hunters are described in
+their sections; **mission runners, explorers and smugglers** (`src/outfit.ts`)
+look for upgrades when docked, at most every `refitEveryMs` (30 min) per
+station, keeping `missionFloat` (10,000cr) as working capital:
+
+- **Value**: a fit is worth the credits per hour it should earn
+  (`missionRate`): more cargo takes more of the jobs on offer (with
+  diminishing returns, up to `missionCargoCap`), more speed shortens jumps
+  (`7 - speed` ticks each), less the fuel it burns. A purchase must pay for
+  itself within `missionPaybackHours` (120h).
+- **Modules**: cargo expanders and afterburners, sold here or up to
+  `refitTripJumps` (3) jumps away. The server's fit preview gives the exact
+  cargo, speed and fuel per jump. They go in a free slot, or replace an ore
+  filter, a spare laser or a smaller module of their kind; the last mining
+  laser goes too once the player holds `shedLasersAt` (5) times its bootstrap
+  goal. Survey scanners stay.
+- **Hulls**: bare hulls of its empire with at least as big a hold, for at most `missionHullShare` (half)
+  of its credits. If a much better one is a single Piloting level away it
+  saves up for that instead. A finished hull is fetched when it is near, or
+  when there is no mission to fly for; then it also visits its empire's
+  capital shipyard every `shipyardTripMs` (12h) when a better hull exists.
+  Cargo is stored during the switch and taken aboard again. Nothing is bought
+  while a smuggling job is open.
 
 ## Trading
 

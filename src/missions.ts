@@ -11,6 +11,7 @@ import {
 	skipKey,
 	Tally,
 } from "./desk.ts";
+import { Shipyard } from "./hull.ts";
 import { errMsg, log } from "./log.ts";
 import type { Memory, PoiInfo } from "./memory.ts";
 import {
@@ -21,8 +22,9 @@ import {
 	PoiGoneError,
 	systemEmpire,
 } from "./nav.ts";
+import { MissionHulls, Outfitter } from "./outfit.ts";
 import type { Pilot } from "./pilot.ts";
-import type { Profile } from "./players.ts";
+import { bootstrapGoal, capitals, type Profile } from "./players.ts";
 import { Reach } from "./reach.ts";
 import { idle } from "./stats.ts";
 import { type Catalog, recordMarketPrices, sellCargo } from "./trade.ts";
@@ -146,6 +148,17 @@ export class MissionBot {
 	private dryBoards = 0;
 	/** How far afield it looks, and how picky it is (see `Reach`). */
 	readonly reach = new Reach("doable missions");
+	/** Cargo and speed modules. */
+	private readonly outfitter: Outfitter;
+	/** What it looks for in a hull. */
+	private readonly hulls: MissionHulls;
+	/** Hull commissions and swaps. */
+	private readonly shipyard: Shipyard;
+	/** When it last looked for upgrades at each station, by base id. */
+	private readonly refitAt = new Map<string, number>();
+	/** Where a finished hull waits, too far to fetch at once. */
+	private hullAt?: PoiInfo;
+	private shipyardTripAt = 0;
 	/** Jumps from here it works within (its range, widened by reach). */
 	get workRange(): number {
 		return this.range;
@@ -173,6 +186,33 @@ export class MissionBot {
 		this.signal = pilot.signal;
 		this.home = pilot.home;
 		this.smuggler = mode === "smuggler";
+		this.outfitter = new Outfitter(
+			this.account,
+			this.catalog,
+			() => this.moduleShops(),
+			() =>
+				(this.account.credits ?? 0) >=
+				config.shedLasersAt *
+					(bootstrapGoal(this.profile) || config.bootstrapCredits),
+		);
+		this.hulls = new MissionHulls(
+			this.account,
+			this.catalog,
+			this.profile.empire,
+			() => {
+				const credits = this.account.credits ?? 0;
+				return Math.min(
+					credits - this.upgradeReserve,
+					credits * config.missionHullShare,
+				);
+			},
+		);
+		this.shipyard = new Shipyard(
+			this.account,
+			this.catalog,
+			this.memory,
+			this.hulls,
+		);
 	}
 
 	/** A market-practice job: buy or sell N units of anything here. */
@@ -563,6 +603,94 @@ export class MissionBot {
 				}
 			}
 		}
+	}
+
+	/** Credits kept back from upgrades: working capital for deliveries. */
+	private get upgradeReserve(): number {
+		return Math.max(
+			config.missionFloat,
+			config.creditReserve +
+				Math.ceil(bootstrapGoal(this.profile) * config.rebootstrapBelow),
+		);
+	}
+
+	/** Charted stations close enough to fly to for a module, nearest first. */
+	private moduleShops(): PoiInfo[] {
+		const here = this.here;
+		if (!here) return [];
+		const dist = this.memory.distances(here, config.refitTripJumps);
+		const n = (p: PoiInfo) => dist.get(p.systemId) ?? 0;
+		return this.memory
+			.pois()
+			.filter(
+				(p) =>
+					p.baseId &&
+					dist.has(p.systemId) &&
+					this.memory.canDock(p.baseId) &&
+					this.memory.empire(p.systemId) !== "",
+			)
+			.sort((a, b) => n(a) - n(b))
+			.slice(0, config.armoryShops);
+	}
+
+	/**
+	 * Reinvest: commission a better hull or switch to a finished one, then
+	 * buy cargo and speed modules. Docked, at most every `refitEveryMs` per
+	 * station. Not with smuggled goods aboard: a switch puts the cargo in
+	 * storage for a moment. Returns whether it flew to another station.
+	 */
+	private async refit(active: Active[]): Promise<boolean> {
+		const base = this.dockedBase;
+		if (!base || (this.account.credits ?? 0) <= this.upgradeReserve)
+			return false;
+		if (active.some((m) => this.isSmuggling(m))) return false;
+		if (Date.now() - (this.refitAt.get(base) ?? 0) < config.refitEveryMs)
+			return false;
+		this.refitAt.set(base, Date.now());
+		this.hullAt = await this.shipyard.service().catch((err) => {
+			log.error("shipyard:", errMsg(err));
+			return undefined;
+		});
+		let stop = this.hullAt;
+		const n = stop ? await this.jumps(stop.systemId) : null;
+		if (n === null || n > config.refitTripJumps)
+			stop = await this.outfitter.upgrade(this.upgradeReserve).catch((err) => {
+				log.error("outfitter:", errMsg(err));
+				return undefined;
+			});
+		if (!stop || this.signal.aborted) return false;
+		// Look again on arrival, whenever it last did there.
+		if (stop.baseId) this.refitAt.delete(stop.baseId);
+		await this.goTo({ systemId: stop.systemId, baseId: stop.baseId });
+		return true;
+	}
+
+	/**
+	 * With no mission to fly for: fetch a finished hull, else visit the
+	 * empire's shipyard when it could afford a better one. Returns whether it
+	 * flew there.
+	 */
+	private async shipyardTrip(active: Active[]): Promise<boolean> {
+		const credits = this.account.credits ?? 0;
+		if (credits <= this.upgradeReserve) return false;
+		if (active.some((m) => this.isSmuggling(m))) return false;
+		let stop = this.hullAt;
+		if (!stop) {
+			if (Date.now() - this.shipyardTripAt < config.shipyardTripMs)
+				return false;
+			const capital = capitals[this.profile.empire];
+			stop = capital ? this.memory.stationOfBase(capital) : undefined;
+			if (!stop || stop.baseId === this.dockedBase || !this.hulls.wanted())
+				return false;
+		}
+		const n = await this.jumps(stop.systemId);
+		if (n === null || n > config.shipyardTripJumps) return false;
+		this.shipyardTripAt = Date.now();
+		this.hullAt = undefined;
+		if (stop.baseId) this.refitAt.delete(stop.baseId);
+		log.info(`no mission to fly for; visiting the shipyard at ${stop.name}`);
+		await this.goTo({ systemId: stop.systemId, baseId: stop.baseId });
+		return true;
 	}
 
 	/**
@@ -1096,6 +1224,12 @@ export class MissionBot {
 			)
 				return pick;
 			const why = `no progress after ${trips.n} trips to ${this.describe(pick.dest)}`;
+			// What the server still wants, to find out why it never counted.
+			for (const o of m.objectives ?? [])
+				if (!o.completed)
+					log.info(
+						`"${m.title}" still open: ${o.type} ${o.item_id ?? ""} ${o.current}/${o.required} (${o.item_id ? this.pilot.inCargo(o.item_id) : 0} aboard) at ${o.target_base ?? o.system_id ?? "?"}${m.sequential_objectives ? ", in order" : ""}`,
+					);
 			if (this.couriers.has(m.mission_id) || this.isSmuggling(m)) {
 				log.warn(`leaving "${m.title}" for now: ${why}`);
 				this.parked.set(m.mission_id, this.progressOf(m));
@@ -1279,6 +1413,8 @@ export class MissionBot {
 			missions = await desk.missions();
 		if (await desk.freeMiningSlots(missions, `${this.mode} jobs`))
 			missions = await desk.missions();
+		// Before taking jobs: a bigger hold takes more of them.
+		if (await this.refit(missions.active)) return true;
 		if (await this.fillSlots(missions)) missions = await desk.missions();
 		if (await this.vet(missions.active)) missions = await desk.missions();
 		if (this.smuggler) await this.repayFixer();
@@ -1325,6 +1461,8 @@ export class MissionBot {
 			}
 			if (handled) return true;
 		}
+
+		if (await this.shipyardTrip(missions.active)) return true;
 
 		// Nothing to do here: look at another board, else wait for this one.
 		// After a full tour of empty boards, new ground comes first: chart the

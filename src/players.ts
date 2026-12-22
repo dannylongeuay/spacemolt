@@ -78,6 +78,15 @@ export const players: Record<string, Profile> = {
 	},
 };
 
+/** Each empire's capital station: its shipyard builds the empire's hulls. */
+export const capitals: Record<string, string> = {
+	solarian: "confederacy_central_command",
+	voidborn: "central_nexus",
+	crimson: "crimson_war_citadel",
+	nebula: "grand_exchange_station",
+	outerrim: "frontier_station",
+};
+
 /** Credits a player bootstraps to before turning to its role. */
 export const bootstrapGoal = (p: Profile): number =>
 	p.bootstrapCredits ?? config.bootstrapCredits;

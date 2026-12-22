@@ -185,16 +185,17 @@ for (const account of accounts) {
 		if (profile.role === "hunter") miner.buyHulls = () => false;
 		// Bootstrapping: reinvest in mining at first, then save towards the
 		// goal once halfway there, so the player actually reaches it. Mining
-		// as fallback work spends at most `fallbackSpendShare` of the credits on
-		// mining kit, never going below the goal (nothing if short of money).
+		// as fallback work buys nothing: a mission runner outfits its ship for
+		// missions instead (src/outfit.ts).
 		miner.reserve = () =>
 			fallbackMining()
-				? Math.max(goal, credits() * (1 - config.fallbackSpendShare))
+				? credits()
 				: credits() >= goal * config.bootstrapSaveFrom
 					? goal
 					: config.creditReserve;
 	}
 	if (role instanceof MissionBot) {
+		miner.buyHulls = () => !fallbackMining();
 		// A mission runner with no missions to run trades for a while, else
 		// mines (and works mining contracts), instead of waiting.
 		role.fallback = async () => {

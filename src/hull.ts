@@ -43,6 +43,14 @@ export interface ShipClassStats {
 	defense_slots?: number;
 	base_hull?: number;
 	base_shield?: number;
+	base_speed?: number;
+	/** Size class: bigger hulls burn more fuel. */
+	scale?: number;
+	hidden?: boolean;
+	/** Prestige hulls: only for pilots with the achievement. */
+	required_achievement?: string;
+	required_faction_achievement?: string;
+	prestige_lock?: string;
 }
 
 export interface ModuleCost extends ModuleStats {
@@ -78,8 +86,10 @@ export function hullOptions(
 	empire: string,
 	current: ShipClassStats,
 	mods: FittedModule[],
+	/** Count this many Piloting levels more than the pilot has. */
+	ahead = 0,
 ): ShipClassStats[] {
-	const piloting = account.skills?.piloting?.level ?? 0;
+	const piloting = (account.skills?.piloting?.level ?? 0) + ahead;
 	const costs = mods.map((m) => stats(catalog, m.type_id) as ModuleCost);
 	const cpu = costs.reduce((n, m) => n + (m?.cpu_usage ?? 0), 0);
 	const power = costs.reduce((n, m) => n + (m?.power_usage ?? 0), 0);
@@ -88,6 +98,10 @@ export function hullOptions(
 	return (catalog.ships as readonly ShipClassStats[]).filter(
 		(c) =>
 			c.id !== current.id &&
+			!c.hidden &&
+			!c.required_achievement &&
+			!c.required_faction_achievement &&
+			!c.prestige_lock &&
 			(c.piloting_required ?? PILOTING_FOR_TIER[c.tier ?? 0] ?? 0) <=
 				piloting &&
 			(c.faction === undefined || c.faction === empire) &&
@@ -253,8 +267,41 @@ export class Shipyard {
 		log.info(
 			`switching to commissioned ${classId}, moving ${mods.map((m) => m.type_id).join(", ") || "no modules"}`,
 		);
-		for (const m of mods)
-			await this.cmd.spacemolt.uninstall_mod({ id: m.module_id });
+		// The modules pass through the hold, and the switch leaves the cargo in
+		// storage here: store it first (goods for missions, say), and take it
+		// aboard the new ship afterwards.
+		const cargo = (this.account.cargo ?? [])
+			.filter((c) => c.quantity > 0)
+			.map((c) => ({ item_id: c.item_id, quantity: c.quantity }));
+		const stored: typeof cargo = [];
+		const reload = async () => {
+			for (const c of stored)
+				await this.cmd.spacemolt_storage
+					.withdraw(c)
+					.catch((err) =>
+						log.error(
+							`${c.quantity} ${c.item_id} left in storage here:`,
+							errMsg(err),
+						),
+					);
+		};
+		const removed: FittedModule[] = [];
+		try {
+			for (const c of cargo) {
+				await this.cmd.spacemolt_storage.deposit(c);
+				stored.push(c);
+			}
+			for (const m of mods) {
+				await this.cmd.spacemolt.uninstall_mod({ id: m.module_id });
+				removed.push(m);
+			}
+		} catch (err) {
+			log.error(`preparing to switch to ${classId} failed:`, errMsg(err));
+			for (const m of removed)
+				await this.cmd.spacemolt.install_mod({ id: m.type_id }).catch(() => {});
+			await reload();
+			return;
+		}
 
 		try {
 			await this.cmd.spacemolt_ship.switch_ship({ id: shipId });
@@ -262,6 +309,7 @@ export class Shipyard {
 			log.error(`switch to ${classId} failed:`, errMsg(err));
 			for (const m of mods)
 				await this.cmd.spacemolt.install_mod({ id: m.type_id }).catch(() => {});
+			await reload();
 			return;
 		}
 		await this.cmd.spacemolt.get_ship({}).catch(() => {});
@@ -287,6 +335,7 @@ export class Shipyard {
 				log.error(`moving ${m.type_id} to ${classId} failed:`, errMsg(err));
 			}
 		}
+		await reload();
 		const s = this.account.ship;
 		log.info(
 			`now flying ${s?.class_name ?? classId}: cargo ${s?.cargo_capacity}, hull ${s?.max_hull}, shield ${s?.max_shield}`,

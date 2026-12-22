@@ -185,8 +185,18 @@ export async function goToPoi(
 		// A mobile station moves between systems: stop picking it here until
 		// a chart shows where it went.
 		if ((err as { code?: string }).code === "invalid_poi") {
-			memory.markGone(poiId, config.poiGoneMs);
 			const msg = errMsg(err);
+			// "... Jump to Frontier to find it.": then it is known to be there.
+			const to = /jump to (.+?) to find it/i.exec(msg)?.[1];
+			const system = to
+				?.trim()
+				.toLowerCase()
+				.replace(/[^a-z0-9]+/g, "_");
+			if (poi && system && memory.system(system)) {
+				memory.movePoi(poiId, system);
+				throw new PoiGoneError(`${poi.name} has moved to ${to}`);
+			}
+			memory.markGone(poiId, config.poiGoneMs);
 			throw new PoiGoneError(
 				`${poi?.name ?? poiId} isn't here (${msg}); leaving it out for now`,
 			);

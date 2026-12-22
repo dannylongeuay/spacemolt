@@ -136,11 +136,47 @@ export const config = {
 	 */
 	fallbackWorkMs: 30 * 60 * 1000,
 	/**
-	 * Mining as fallback work spends at most this share of the player's
-	 * credits on mining kit, and never takes it below the bootstrap goal (so a
-	 * player short of money spends nothing).
+	 * Mission runners' ships and modules (src/outfit.ts). A fit is valued at
+	 * the credits per hour it should earn: `missionIncome` for a hold of 100
+	 * at speed 2, growing with cargo to the power `missionCargoWeight` (up to
+	 * `missionCargoCap`) and with jobs per hour (`missionJumps` jumps and
+	 * `missionDockSecs` docked each), less fuel at `missionFuelPrice`.
+	 * Rough figures from the runs of 2026-12-21; they only have to rank fits.
 	 */
-	fallbackSpendShare: 0.05,
+	missionIncome: 3000,
+	missionCargoWeight: 0.3,
+	missionCargoCap: 400,
+	missionJumps: 3,
+	missionDockSecs: 60,
+	missionFuelPrice: 4,
+	/** A purchase must pay for itself within this many hours... */
+	missionPaybackHours: 120,
+	/** ...and add at least this share of income (module, hull). */
+	missionUpgradeMinGain: 0.03,
+	missionHullMinGain: 0.1,
+	/** Never fit a ship so thirsty that a full tank covers fewer jumps. */
+	missionMinJumpRange: 12,
+	/** Save up when a hull one Piloting level away adds this many times more. */
+	missionHullWaitGain: 1.5,
+	/** A hull may cost at most this share of its credits. */
+	missionHullShare: 0.5,
+	/** Credits kept as working capital (goods for deliveries). */
+	missionFloat: 10_000,
+	/** Look for upgrades at a station at most this often. */
+	refitEveryMs: 30 * 60 * 1000,
+	/** Fly at most this many jumps out of the way for a module or built hull. */
+	refitTripJumps: 3,
+	/**
+	 * With no mission to fly for: visit the empire's capital shipyard, at most
+	 * this many jumps away, this often, when a better hull is within reach.
+	 */
+	shipyardTripJumps: 12,
+	shipyardTripMs: 12 * 60 * 60 * 1000,
+	/**
+	 * A mission runner with this many times its bootstrap goal gives up its
+	 * mining laser's slot (it won't need to bootstrap again).
+	 */
+	shedLasersAt: 5,
 	/**
 	 * Trading (src/trader.ts): a player with nothing else to do buys where an
 	 * item's ask is low and sells into a richer bid at another station in

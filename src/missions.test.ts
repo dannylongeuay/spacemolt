@@ -89,7 +89,12 @@ function fakeWorld(active: Active[] = [], max = 5) {
 		homeSystem: "a",
 		maxJumps: 2,
 	};
-	const catalog = { items: [], item: () => undefined } as unknown as Catalog;
+	const catalog = {
+		items: [],
+		ships: [],
+		item: () => undefined,
+		ship: () => undefined,
+	} as unknown as Catalog;
 	// Waits end at once: the signal is already aborted.
 	const ctl = new AbortController();
 	ctl.abort();
@@ -594,6 +599,24 @@ describe("fuel", () => {
 });
 
 describe("navigation", () => {
+	test("a mobile station that moved is put where the server says it is", async () => {
+		const w = fakeWorld();
+		(w.pilot.account as { location: unknown }).location = {
+			system_id: "a",
+			poi_id: "belt_a",
+		};
+		w.handlers.travel = () => {
+			throw Object.assign(
+				new Error("It's not here right now. Jump to B to find it."),
+				{ code: "invalid_poi" },
+			);
+		};
+		await expect(goToPoi(w.pilot.account, w.memory, "st_a")).rejects.toThrow(
+			"has moved to B",
+		);
+		expect(w.memory.stationOfBase("base_a")?.systemId).toBe("b");
+	});
+
 	test("already_here from the server counts as arrival", async () => {
 		const w = fakeWorld();
 		let refreshed = 0;

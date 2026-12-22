@@ -171,6 +171,16 @@ export class World {
 		this.gone.set(poiId, Date.now() + ms);
 	}
 
+	/** A mobile station is now in another system. */
+	movePoi(poiId: string, systemId: string): void {
+		const poi = this.data.pois[poiId];
+		if (!poi) return;
+		poi.systemId = systemId;
+		this.gone.delete(poiId);
+		const { id, type, name, baseId } = poi;
+		this.enqueue((s) => s.savePoiMeta({ id, systemId, type, name, baseId }));
+	}
+
 	recordSystem(
 		sys: SystemInfo,
 		pois: Omit<PoiInfo, "deposits" | "seenAt" | "yields">[],
@@ -383,6 +393,10 @@ export class Memory {
 
 	markGone(poiId: string, ms: number): void {
 		this.world.markGone(poiId, ms);
+	}
+
+	movePoi(poiId: string, systemId: string): void {
+		this.world.movePoi(poiId, systemId);
 	}
 
 	recordSystem(

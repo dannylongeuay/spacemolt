@@ -9,6 +9,8 @@ export interface Stepper {
 	step(): Promise<void>;
 	/** What the next step is spent on, for stats (default: the phase). */
 	label?(): string;
+	/** Fight a battle it got caught in (a hunter; others flee). */
+	defend?(): Promise<void>;
 }
 
 type Phase = "bootstrap" | "role";
@@ -74,10 +76,8 @@ export class Player {
 	/** Deal with a battle the current step ran into. */
 	private async inBattle(): Promise<void> {
 		try {
-			if (this.profile.role === "hunter" && this.role !== this.bootstrap) {
-				log.info("in a battle: fighting it out");
-				// The hunter's step finishes a battle in progress first.
-				await this.role.step();
+			if (this.role.defend) {
+				await this.role.defend();
 				return;
 			}
 			log.warn("caught in a battle: fleeing");

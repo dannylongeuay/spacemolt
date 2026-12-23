@@ -283,6 +283,14 @@ export const config = {
 	 */
 	smugglerOpenSlots: 2,
 
+	/**
+	 * Hunter: when `huntTrialMs` of hunting earned less than `huntMinIncome`
+	 * credits per hour, it runs missions for `huntMissionsMs` before it hunts
+	 * again.
+	 */
+	huntTrialMs: 60 * 60 * 1000,
+	huntMinIncome: 1000,
+	huntMissionsMs: 6 * 60 * 60 * 1000,
 	/** Hunter: re-check a hunting ground for quarry after this long. */
 	huntRecheckMs: 20 * 60 * 1000,
 	/** Hunter: dock for repairs when the hull falls below this fraction. */

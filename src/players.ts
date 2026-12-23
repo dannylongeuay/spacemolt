@@ -17,7 +17,7 @@ export interface Profile {
 	homeSystem?: string;
 	/** Operate in systems at most this many jumps from home. */
 	maxJumps: number;
-	/** Miner: range for the missions it runs when mining doesn't pay. */
+	/** Miner and hunter: range for the missions run when their work doesn't pay. */
 	missionJumps?: number;
 	/**
 	 * Mine until holding this many credits before turning to the role
@@ -77,13 +77,15 @@ export const players: Record<string, Profile> = {
 	/**
 	 * Crimson hunter: hunts wildlife and NPC pirates for bounties and loot,
 	 * picking only fights it can win and fleeing when the hull gets low.
-	 * Bootstraps the price of a shield booster and repair kits first.
+	 * Bootstraps the price of a shield booster and repair kits first, and
+	 * runs missions while hunting doesn't pay.
 	 */
 	Cutt: {
 		role: "hunter",
 		empire: "crimson",
 		homeSystem: "krynn",
 		maxJumps: 3,
+		missionJumps: 5,
 		bootstrapCredits: 3000,
 		maxPirateTier: 1,
 	},

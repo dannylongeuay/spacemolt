@@ -21,6 +21,7 @@ import {
 	goToSystem,
 	PoiGoneError,
 	systemEmpire,
+	UnreachableError,
 } from "./nav.ts";
 import { ShipOrders } from "./orders.ts";
 import { MissionHulls, Outfitter } from "./outfit.ts";
@@ -254,6 +255,14 @@ export class MissionBot {
 		return (
 			this.isMarketJob(m) ||
 			(objs.length > 0 && objs.every((o) => VISIT_OBJECTIVE.test(o.type)))
+		);
+	}
+
+	/** A hunter's own bounty or hunt, held while it runs other missions. */
+	private isHunt(m: { type: string }): boolean {
+		return (
+			this.profile.role === "hunter" &&
+			/combat|bounty|hunt|pirate|kill/i.test(m.type)
 		);
 	}
 
@@ -537,6 +546,8 @@ export class MissionBot {
 	/** Sell cargo no active mission needs (e.g. leftovers of dropped ones). */
 	private async sellSpare(missions: Missions): Promise<void> {
 		const keep = new Set<string>(this.orders.held());
+		// A hunter's repair kits are for its fights.
+		if (this.profile.role === "hunter") keep.add("repair_kit");
 		for (const m of missions.active)
 			for (const o of m.objectives ?? []) if (o.item_id) keep.add(o.item_id);
 		const spare = (this.account.cargo ?? []).some(
@@ -660,6 +671,8 @@ export class MissionBot {
 	 */
 	private async refit(active: Active[]): Promise<boolean> {
 		const base = this.dockedBase;
+		// A hunter outfits its ship for combat (see CombatBot), not for cargo.
+		if (this.profile.role === "hunter") return false;
 		if (!base || (this.account.credits ?? 0) <= this.upgradeReserve)
 			return false;
 		if (active.some((m) => this.isSmuggling(m))) return false;
@@ -718,6 +731,7 @@ export class MissionBot {
 	 */
 	private async shipyardTrip(active: Active[]): Promise<boolean> {
 		this.holdCargoJobs = false;
+		if (this.profile.role === "hunter") return false;
 		if ((this.account.credits ?? 0) <= this.upgradeReserve) return false;
 		if (!this.hullAt) {
 			if (this.shipyard.ordered || !this.takeJobs()) return false;
@@ -1129,7 +1143,7 @@ export class MissionBot {
 	 */
 	private noteBoard(taken: number, active: Active[]): void {
 		const working = active.filter(
-			(m) => !isMining(m.type) && !this.isMarketJob(m),
+			(m) => !isMining(m.type) && !this.isMarketJob(m) && !this.isHunt(m),
 		).length;
 		this.dryBoards = taken || working ? 0 : this.dryBoards + 1;
 		if (taken || working) this.reach.busy();
@@ -1258,6 +1272,7 @@ export class MissionBot {
 			this.vetted.add(m.mission_id);
 			const open = (m.objectives ?? []).filter((o) => !o.completed);
 			if (!open.length || isMining(m.type) || this.isMarketJob(m)) continue;
+			if (this.isHunt(m)) continue;
 			if (this.couriers.has(m.mission_id) || this.isSmuggling(m)) continue;
 			const asOffer = {
 				...m,
@@ -1319,15 +1334,23 @@ export class MissionBot {
 					log.info(
 						`"${m.title}" still open: ${o.type} ${o.item_id ?? ""} ${o.current}/${o.required} (${o.item_id ? this.pilot.inCargo(o.item_id) : 0} aboard) at ${o.target_base ?? o.system_id ?? "?"}${m.sequential_objectives ? ", in order" : ""}`,
 					);
-			if (this.couriers.has(m.mission_id) || this.isSmuggling(m)) {
-				log.warn(`leaving "${m.title}" for now: ${why}`);
-				this.parked.set(m.mission_id, this.progressOf(m));
-			} else {
-				this.skip.add(skipKey(m));
-				await this.desk.abandon(m, why);
-			}
+			await this.giveUp(m, why);
 			left = left.filter((x) => x !== m);
 		}
+	}
+
+	/**
+	 * Abandon a mission it can't finish, or, for a smuggling job (its cargo
+	 * would become debt), only leave it out until it advances.
+	 */
+	private async giveUp(m: Active, why: string): Promise<void> {
+		if (this.couriers.has(m.mission_id) || this.isSmuggling(m)) {
+			log.warn(`leaving "${m.title}" for now: ${why}`);
+			this.parked.set(m.mission_id, this.progressOf(m));
+			return;
+		}
+		this.skip.add(skipKey(m));
+		await this.desk.abandon(m, why);
 	}
 
 	/** Fly to a picked stop and count the trip (also if the stop has moved). */
@@ -1346,6 +1369,10 @@ export class MissionBot {
 		} catch (err) {
 			// Other errors (a lost connection, say) aren't the mission's fault.
 			if (err instanceof PoiGoneError) count();
+			if (err instanceof UnreachableError) {
+				await this.giveUp(pick.mission, err.message);
+				return;
+			}
 			throw err;
 		}
 		count();
@@ -1539,6 +1566,8 @@ export class MissionBot {
 				if (isMining(m.type)) continue;
 				// Market practice from bootstrapping is done at any market.
 				if (this.isMarketJob(m)) continue;
+				// A hunter's bounty under way waits until it hunts again.
+				if (this.isHunt(m)) continue;
 				// Abandoning a courier run with its cargo aboard makes the
 				// cargo fixer debt: keep it until it can be delivered.
 				if (this.couriers.has(m.mission_id) || this.isSmuggling(m)) {
@@ -1563,7 +1592,7 @@ export class MissionBot {
 		const unknown = dry ? await this.unchartedSystem() : undefined;
 		if (unknown) {
 			log.info(`nothing doable here; exploring ${unknown} for more boards`);
-			await this.goTo({ systemId: unknown });
+			await this.explore(unknown);
 			return true;
 		}
 		// Then other work between tours of the boards.
@@ -1576,14 +1605,21 @@ export class MissionBot {
 		const next = await this.staleBoard();
 		if (next) {
 			log.info(`nothing doable here; checking the board at ${next.name}`);
-			await this.goTo({ systemId: next.systemId, baseId: next.baseId });
+			try {
+				await this.goTo({ systemId: next.systemId, baseId: next.baseId });
+			} catch (err) {
+				if (!(err instanceof UnreachableError) || !next.baseId) throw err;
+				// Out of the ship's reach: count it as read, so another is next.
+				log.info(err.message);
+				this.boardReadAt.set(next.baseId, Date.now());
+			}
 			return true;
 		}
 		// No other board known: chart the nearest policed system in range.
 		const uncharted = dry ? undefined : await this.unchartedSystem();
 		if (uncharted) {
 			log.info(`nothing doable here; exploring ${uncharted} for more boards`);
-			await this.goTo({ systemId: uncharted });
+			await this.explore(uncharted);
 			return true;
 		}
 		this.reach.idle();
@@ -1591,6 +1627,17 @@ export class MissionBot {
 		log.info("no doable missions in range; waiting");
 		await idle(config.idleWaitMs, this.signal);
 		return true;
+	}
+
+	/** Chart a new system; one out of the ship's reach isn't tried again. */
+	private async explore(systemId: string): Promise<void> {
+		try {
+			await this.goTo({ systemId });
+		} catch (err) {
+			if (!(err instanceof UnreachableError)) throw err;
+			log.info(err.message);
+			this.skip.add(`system:${systemId}`);
+		}
 	}
 
 	/** Turn to fallback work, if there is any. */

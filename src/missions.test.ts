@@ -4,7 +4,7 @@ import { MinerBot } from "./bot.ts";
 import type { Active } from "./desk.ts";
 import { Memory, World } from "./memory.ts";
 import { MissionBot } from "./missions.ts";
-import { goToPoi } from "./nav.ts";
+import { goToPoi, UnreachableError } from "./nav.ts";
 import { Pilot } from "./pilot.ts";
 import type { Profile } from "./players.ts";
 import type { Catalog } from "./trade.ts";
@@ -195,6 +195,17 @@ describe("mission loop", () => {
 			})),
 			...more,
 		}) as unknown as Active;
+
+	test("a mission out of the ship's reach is abandoned, not retried", async () => {
+		const w = fakeWorld([mission([{ system_id: "b", target_base: "base_b" }])]);
+		(w.bot as unknown as { goTo: () => Promise<void> }).goTo = async () => {
+			throw new UnreachableError("not enough fuel to reach b");
+		};
+		await w.bot.tryStep();
+		expect(w.calls.filter((c) => c.endsWith(".abandon_mission"))).toHaveLength(
+			1,
+		);
+	});
 
 	/** Two deliveries, one per station, with the goods for both aboard. */
 	function splitDelivery(more: Record<string, unknown> = {}) {

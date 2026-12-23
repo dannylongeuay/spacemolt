@@ -9,6 +9,7 @@ import { MissionBot } from "./missions.ts";
 import { Pilot } from "./pilot.ts";
 import { Player } from "./player.ts";
 import { bootstrapGoal, players } from "./players.ts";
+import { HunterWork } from "./hunterwork.ts";
 import { Ledger } from "./ledger.ts";
 import { Store } from "./store.ts";
 import { Trader } from "./trader.ts";
@@ -162,14 +163,17 @@ for (const account of accounts) {
 	/** Credits a role never trades below: less would send it back to bootstrapping. */
 	const floor =
 		config.creditReserve + Math.ceil(goal * config.rebootstrapBelow);
-	/** Missions a miner runs while mining doesn't pay (see MinerWork). */
+	/**
+	 * Missions a miner or hunter runs while its own work doesn't pay (see
+	 * MinerWork and HunterWork).
+	 */
 	const sideMissions =
-		role === miner ? new MissionBot(pilot, "missions") : undefined;
+		role instanceof MissionBot ? undefined : new MissionBot(pilot, "missions");
 	const trader = new Trader(pilot, {
 		range: () =>
 			role instanceof MissionBot
 				? role.workRange
-				: minerWork?.onMissions && sideMissions
+				: (minerWork ?? hunterWork)?.onMissions && sideMissions
 					? sideMissions.workRange
 					: profile.maxJumps,
 		budget: () =>
@@ -190,7 +194,14 @@ for (const account of accounts) {
 		surveyedAt = Date.now();
 		await trader.survey().catch(() => 0);
 	};
-	const minerWork = sideMissions && new MinerWork(miner, sideMissions, survey);
+	const minerWork =
+		sideMissions && role === miner
+			? new MinerWork(miner, sideMissions, survey)
+			: undefined;
+	const hunterWork =
+		sideMissions && role instanceof CombatBot
+			? new HunterWork(role, sideMissions, credits, survey)
+			: undefined;
 	const trading = () =>
 		!!trader.plan || (fallbackKind === "trading" && Date.now() < fallbackUntil);
 	if (role !== miner) {
@@ -268,7 +279,7 @@ for (const account of accounts) {
 								? "fallback mining"
 								: profile.role,
 				}
-			: (minerWork ?? role);
+			: (minerWork ?? hunterWork ?? role);
 	// Bootstrapping also takes the starter jobs (market practice, visits)
 	// whenever it docks, and mines the rest of the time.
 	const starter = new MissionBot(pilot, "starter");

@@ -1,0 +1,65 @@
+import { expect, test } from "bun:test";
+import { config } from "./config.ts";
+import { HunterWork } from "./hunterwork.ts";
+
+function setup(pay: number) {
+	const did: string[] = [];
+	const clock = { now: 0 };
+	const purse = { credits: 5000 };
+	const hunter = {
+		step: async () => {
+			did.push("hunt");
+			purse.credits += pay;
+		},
+		defend: async () => {
+			did.push("defend");
+		},
+		dropIdleHunts: async () => {
+			did.push("drop");
+		},
+	};
+	const missions = {
+		flying: false,
+		takeJobs: () => true,
+		step: async () => {
+			did.push(missions.takeJobs() ? "mission" : "wind down");
+		},
+	};
+	const work = new HunterWork(
+		hunter,
+		missions,
+		() => purse.credits,
+		undefined,
+		() => clock.now,
+	);
+	return { did, clock, missions, work };
+}
+
+test("keeps hunting while it pays", async () => {
+	const s = setup(config.huntMinIncome * 2);
+	await s.work.step();
+	s.clock.now = config.huntTrialMs;
+	await s.work.step();
+	expect(s.did).toEqual(["hunt", "hunt"]);
+	expect(s.work.label()).toBe("hunter");
+});
+
+test("runs missions when hunting earns nothing, then hunts again", async () => {
+	const s = setup(-10);
+	await s.work.step();
+	s.clock.now = config.huntTrialMs;
+	await s.work.step();
+	expect(s.work.label()).toBe("fallback missions");
+	s.clock.now += config.huntMissionsMs;
+	s.missions.flying = true;
+	await s.work.step();
+	s.missions.flying = false;
+	await s.work.step();
+	expect(s.did).toEqual(["hunt", "drop", "mission", "wind down", "hunt"]);
+});
+
+test("fights when caught in a battle on a mission", async () => {
+	const s = setup(0);
+	await s.work.defend();
+	expect(s.did).toEqual(["defend"]);
+});

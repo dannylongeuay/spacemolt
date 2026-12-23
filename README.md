@@ -147,7 +147,9 @@ booster and repair kits, then:
 2. **Hunting ground**: the nearest asteroid belt in range not checked in
    `huntRecheckMs`. Wildlife lives at belts; with a pirate bounty open, belts in
    lawless systems (where pirates roam) come first, otherwise it stays in
-   policed space. Uncharted systems in range are charted on the way.
+   policed space. Uncharted systems in range are charted on the way. While
+   neither pirates nor finished jobs turn up, its reach widens and policed
+   belts rank lower, so it gets to the lawless ones farther out.
 3. **Picks a fight** from `get_nearby`. A pirate crew fights as one, so it
    counts every ship of the crew at the POI: it attacks only crews with no
    boss, at most `maxPirateCrew` ships and hull plus shields at most
@@ -168,6 +170,13 @@ booster and repair kits, then:
    Before each fight it waits for shields to recharge to `combatShieldMin`
    (90%) of full, for at most `combatShieldWaitMs` (5 min), then looks again;
    a nearly dead creature is attacked at once.
+
+When `huntTrialMs` (1h) of hunting earned under `huntMinIncome` (1,000cr/h),
+it drops the hunts and bounties that got nowhere and runs missions within
+`missionJumps` for `huntMissionsMs` (6h), then hunts again
+(`src/hunterwork.ts`). Those missions buy no cargo modules or hulls: its
+money goes into its combat fit when it is back at hunting. Attacked
+meanwhile, it still fights.
 
 ## Smuggler
 
@@ -211,7 +220,10 @@ they're listed instead.
 Every player short of fuel for a jump refuels at a station in the system it
 is in, or, with none there, calls a Salvage Authority tow (`distress_signal`
 type `tow`: a fee, and about 5 minutes waiting in place) and refuels where
-the tug docks it. The hunter also heads back to dock below
+the tug docks it. A route longer than a full tank lasts is flown in legs,
+refuelling at charted stations on the way (or a short detour off it); when
+none is in reach, a mission runner abandons the mission (a smuggling job is
+left out instead) and leaves boards and systems there alone. The hunter also heads back to dock below
 `huntRefuelBelow` (half a tank).
 
 A POI that isn't where it was charted (mobile stations move between systems)

@@ -16,7 +16,13 @@ import {
 import { Shipyard } from "./hull.ts";
 import { errMsg, log, sleep } from "./log.ts";
 import type { Memory, PoiInfo } from "./memory.ts";
-import { chartCurrentSystem, dockAt, goToPoi, goToSystem } from "./nav.ts";
+import {
+	chartCurrentSystem,
+	dockAt,
+	goToPoi,
+	goToSystem,
+	systemEmpire,
+} from "./nav.ts";
 import type { Pilot } from "./pilot.ts";
 import { bootstrapGoal, type Profile } from "./players.ts";
 import { Reach } from "./reach.ts";
@@ -195,6 +201,7 @@ export class CombatBot {
 			const r = await this.desk.complete(m);
 			if (!r) continue;
 			done++;
+			this.reach.busy();
 			if (r.chain_next) await this.accept(r.chain_next, "next in chain");
 		}
 		return done;
@@ -445,6 +452,21 @@ export class CombatBot {
 	}
 
 	/**
+	 * Look up who owns the systems in range (once each): only known lawless
+	 * ones are worth charting for pirates.
+	 */
+	private async learnEmpires(): Promise<void> {
+		const range = this.memory.distances(
+			this.home,
+			this.profile.maxJumps + this.reach.jumps,
+		);
+		for (const id of range.keys()) {
+			if (this.signal.aborted) return;
+			await systemEmpire(this.account, this.memory, id);
+		}
+	}
+
+	/**
 	 * The next place to look for quarry: the nearest asteroid belt not
 	 * checked lately. With a pirate bounty open, belts in lawless systems
 	 * (where pirates roam) come first; otherwise policed ones, preferring
@@ -465,7 +487,9 @@ export class CombatBot {
 			const lawless = this.lawless(systemId);
 			// Lawless space only when pirates are wanted.
 			if (lawless && !wantPirates) continue;
-			const bias = wantPirates === lawless ? 0 : 3;
+			// Belts near home are due again all the time: unless policed ones
+			// lose ground while nothing pays, it never gets to the lawless ones.
+			const bias = wantPirates === lawless ? 0 : 3 * (1 + this.reach.level);
 			if (!sys) {
 				if (this.skip.has(`system:${systemId}`)) continue;
 				const score = jumps + bias + 0.5;
@@ -640,6 +664,7 @@ export class CombatBot {
 		if (!quarry) {
 			// Only an empty belt waits out huntRecheckMs: after a fight it looks again.
 			if (poiId) this.checkedAt.set(poiId, Date.now());
+			this.reach.idle();
 			log.info(
 				`nothing to fight here (${nearby.pirate_count} pirates, ${nearby.creature_count} creatures)`,
 			);
@@ -673,7 +698,9 @@ export class CombatBot {
 			return false;
 		}
 		const outcome = await this.fight();
-		this.reach.busy();
+		// Small game pays next to nothing: only pirates count as work found.
+		if (quarry.kind === "pirate") this.reach.busy();
+		else this.reach.idle();
 		if (
 			quarry.kind === "creature" &&
 			(outcome === "escaped" ||
@@ -871,6 +898,27 @@ export class CombatBot {
 
 	// ---- the loop ------------------------------------------------------------
 
+	/** In a battle, whatever it was doing: fight it out and loot. */
+	async defend(): Promise<void> {
+		if (!(await this.battleStatus())) return;
+		log.info("in a battle: fighting it out");
+		await this.fight();
+		await this.loot();
+	}
+
+	/**
+	 * Abandon hunts and bounties that got nowhere, so their slots are free for
+	 * other missions. They may be taken again when it goes back to hunting.
+	 */
+	async dropIdleHunts(): Promise<void> {
+		for (const m of (await this.desk.missions()).active) {
+			if (!this.isCombatJob(m) || m.percent_complete > 0) continue;
+			if ((m.objectives ?? []).some((o) => o.completed || o.current > 0))
+				continue;
+			await this.desk.abandon(m, "no progress while hunting");
+		}
+	}
+
 	async step(): Promise<void> {
 		// Restarted mid-battle: finish it first.
 		if (await this.battleStatus()) {
@@ -913,6 +961,7 @@ export class CombatBot {
 		)
 			return;
 
+		if (wantPirates) await this.learnEmpires();
 		const ground = this.nextGround(wantPirates);
 		if (!ground) {
 			this.reach.idle();

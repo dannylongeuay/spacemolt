@@ -42,7 +42,17 @@ async function ensureUndocked(account: Account): Promise<void> {
 	if (account.location?.docked_at) await account.commands.spacemolt.undock();
 }
 
-/** Jump (possibly multi-hop) to a system. */
+/** The ship can't get there: no route, or no way to refuel along it. */
+export class UnreachableError extends Error {}
+
+/** Most refuelling stops on one trip. */
+const MAX_FUEL_STOPS = 6;
+
+/**
+ * Jump (possibly multi-hop) to a system. A route longer than the tank lasts
+ * is flown in legs, refuelling at charted stations on the way; with none
+ * within reach it throws `UnreachableError`.
+ */
 export async function goToSystem(
 	account: Account,
 	memory: Memory,
@@ -50,21 +60,46 @@ export async function goToSystem(
 ): Promise<void> {
 	if (account.location?.system_id === systemId) return;
 	await ensureUndocked(account);
-	const route = async () =>
-		(await account.commands.spacemolt.find_route({ id: systemId }))
+	const route = async (to: string) => {
+		const plan = (await account.commands.spacemolt.find_route({ id: to }))
 			.structuredContent;
-	let plan = await route();
-	if (!plan?.found) throw new Error(`no route to ${systemId}`);
-	if (plan.estimated_fuel > plan.fuel_available) {
-		// Short of fuel: refuel here if there is a station, else get towed.
-		await refuelOrTow(account, memory);
+		if (!plan?.found) throw new UnreachableError(`no route to ${to}`);
+		return plan;
+	};
+	let plan = await route(systemId);
+	for (let stops = 0; plan.estimated_fuel > plan.fuel_available; stops++) {
+		const here = account.location?.system_id;
+		const full = plan.fuel_available >= (account.ship?.max_fuel ?? 0);
+		const stop = fuelStop(memory, plan, systemId);
+		if (stops >= MAX_FUEL_STOPS || (full && !stop))
+			throw new UnreachableError(
+				`not enough fuel to reach ${systemId}: it takes ${plan.estimated_fuel}, the ship has ${plan.fuel_available}, and no known station on the way is in reach`,
+			);
+		if (!full && ((here && memory.stationsIn(here)[0]) || !stop)) {
+			// Short of fuel: refuel here if there is a station, else get towed.
+			await refuelOrTow(account, memory);
+		} else if (stop) {
+			log.info(
+				`${systemId} takes ${plan.estimated_fuel} fuel (have ${plan.fuel_available}): refuelling at ${stop.name} on the way`,
+			);
+			await jumpAlong(account, (await route(stop.systemId)).route);
+			await goToPoi(account, memory, stop.id);
+			await dockAt(account, memory, stop);
+			await refuel(account, memory);
+		}
 		await ensureUndocked(account);
-		plan = await route();
-		if (!plan?.found) throw new Error(`no route to ${systemId}`);
-		if (plan.estimated_fuel > plan.fuel_available)
-			throw new Error(`not enough fuel to reach ${systemId}`);
+		if (account.location?.system_id === systemId) return;
+		plan = await route(systemId);
 	}
-	for (const hop of plan.route) {
+	await jumpAlong(account, plan.route);
+	if (!memory.system(systemId)) await chartCurrentSystem(account, memory);
+}
+
+async function jumpAlong(
+	account: Account,
+	route: { system_id: string; name: string }[],
+): Promise<void> {
+	for (const hop of route) {
 		if (hop.system_id === account.location?.system_id) continue;
 		log.info(`jumping to ${hop.name}`);
 		try {
@@ -73,7 +108,44 @@ export async function goToSystem(
 			if (!(await alreadyThere(account, err))) throw err;
 		}
 	}
-	if (!memory.system(systemId)) await chartCurrentSystem(account, memory);
+}
+
+/**
+ * Where to refuel on a route longer than the fuel lasts: of the charted
+ * stations within reach (on the route, or a detour off it), the one that
+ * leaves the fewest jumps to go. Never one that gets the ship no closer.
+ */
+export function fuelStop(
+	memory: Memory,
+	plan: {
+		route: { system_id: string }[];
+		fuel_per_jump: number;
+		fuel_available: number;
+	},
+	systemId: string,
+): PoiInfo | undefined {
+	const total = plan.route.length - 1;
+	const start = plan.route[0]?.system_id;
+	if (!start || total < 1) return undefined;
+	const reach = Math.floor(
+		plan.fuel_available / Math.max(plan.fuel_per_jump, 1),
+	);
+	const away = memory.distances(start, reach);
+	const toGo = memory.distances(systemId);
+	for (const [i, hop] of plan.route.entries()) {
+		away.set(hop.system_id, i);
+		toGo.set(hop.system_id, total - i);
+	}
+	let best: { poi: PoiInfo; left: number; n: number } | undefined;
+	for (const [id, n] of away) {
+		const left = toGo.get(id);
+		if (n < 1 || n > reach || left === undefined || left >= total) continue;
+		if (best && (left > best.left || (left === best.left && n >= best.n)))
+			continue;
+		const poi = memory.stationsIn(id)[0];
+		if (poi) best = { poi, left, n };
+	}
+	return best?.poi;
 }
 
 /**
@@ -127,9 +199,14 @@ export async function refuel(
 	quantity?: number,
 ): Promise<void> {
 	const before = account.ship?.fuel ?? 0;
-	const r = await account.commands.spacemolt.refuel(
-		quantity ? { quantity } : {},
-	);
+	const r = await account.commands.spacemolt
+		.refuel(quantity ? { quantity } : {})
+		.catch(async (err) => {
+			// Full already: the cached state missed it.
+			if ((err as { code?: string }).code !== "tank_full") throw err;
+			await account.refresh().catch(() => {});
+		});
+	if (!r) return;
 	const d = r.delta?.details as
 		| {
 				cost?: number;

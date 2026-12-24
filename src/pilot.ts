@@ -26,7 +26,7 @@ export class Pilot {
 		readonly signal: AbortSignal,
 	) {
 		this.home = profile.homeSystem ?? account.location?.system_id ?? "unknown";
-		this.desk = new MissionDesk(account);
+		this.desk = new MissionDesk(account, memory.world);
 	}
 
 	get s(): Commands {

@@ -50,6 +50,15 @@ export class Economy {
 		private readonly bestBid?: (itemId: string) => number | undefined,
 		/** Share of its last price that ore nobody bids for is worth (see `price`). */
 		private readonly unbidShare: () => number = () => config.unbidValueShare,
+		/**
+		 * What a load mined at a belt would fetch at the best station to sell
+		 * it, going by what the bids there take; undefined to value ore by the
+		 * unit (see `price`), which assumes bids without end.
+		 */
+		private readonly loadValue?: (
+			load: Map<string, number>,
+			poi: PoiInfo,
+		) => number | undefined,
 	) {}
 
 	/**
@@ -86,7 +95,12 @@ export class Economy {
 	 * worth their reward per unit on top (for choosing where to mine, not for
 	 * judging upgrades: a contract pays once).
 	 */
-	valuePerUnit(poi: PoiInfo, filters: Set<string>, contracts = false): number {
+	valuePerUnit(
+		poi: PoiInfo,
+		filters: Set<string>,
+		contracts = false,
+		cargo = 0,
+	): number {
 		const left = new Set(
 			(poi.deposits ?? [])
 				.filter((d) => d.remaining === -1 || (d.remaining ?? 0) > 0)
@@ -96,15 +110,26 @@ export class Economy {
 		const weights: [string, number][] = mix
 			? Object.entries(mix)
 			: (poi.deposits ?? []).map((d) => [d.item_id, d.richness ?? 50]);
-		let units = 0;
+		const ores = weights.filter(
+			([id, w]) =>
+				w > 0 && !filters.has(id) && !(poi.deposits && !left.has(id)),
+		);
+		const units = ores.reduce((n, [, w]) => n + w, 0);
+		if (units <= 0) return 0;
+		const load =
+			cargo > 0
+				? this.loadValue?.(
+						new Map(ores.map(([id, w]) => [id, (cargo * w) / units])),
+						poi,
+					)
+				: undefined;
 		let value = 0;
-		for (const [id, w] of weights) {
-			if (w <= 0 || filters.has(id) || (poi.deposits && !left.has(id)))
-				continue;
-			units += w;
-			value += w * (this.price(id) + (contracts ? this.bonus(id) : 0));
-		}
-		return units > 0 ? value / units : 0;
+		for (const [id, w] of ores)
+			value +=
+				w *
+				((load === undefined ? this.price(id) : 0) +
+					(contracts ? this.bonus(id) : 0));
+		return value / units + (load ?? 0) / Math.max(cargo, 1);
 	}
 
 	/**
@@ -133,7 +158,7 @@ export class Economy {
 
 	/** Credits per hour mining this belt with this fit. */
 	rate(fit: Fit, poi: PoiInfo, contracts = false): number {
-		const vpu = this.valuePerUnit(poi, fit.filters, contracts);
+		const vpu = this.valuePerUnit(poi, fit.filters, contracts, fit.cargo);
 		if (vpu <= 0) return 0;
 		return (
 			this.perf.unitsPerHour(fit.cargo, fit.power, this.overheadSecs(poi)) * vpu

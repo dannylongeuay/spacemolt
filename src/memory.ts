@@ -1,3 +1,4 @@
+import type { Offer } from "./desk.ts";
 import { errMsg, log } from "./log.ts";
 import type {
 	PlayerPersistence,
@@ -116,6 +117,10 @@ export class World {
 		string,
 		{ at: number; items: Map<string, Quote> }
 	>();
+	/** Mission boards as last read by any player (not persisted). */
+	private readonly boards = new Map<string, { at: number; offers: Offer[] }>();
+	/** Who last set out to read a board, by base id. */
+	private readonly boardClaims = new Map<string, { by: string; at: number }>();
 	private readonly queue = new WriteQueue<WorldPersistence>();
 
 	/** Persist every change to `store` from now on. */
@@ -265,6 +270,30 @@ export class World {
 			items: new Map(quotes.map((q) => [q.itemId, q])),
 		});
 		this.enqueue((s) => s.saveMarket(baseId, at, quotes));
+	}
+
+	recordBoard(baseId: string, offers: Offer[]): void {
+		this.boards.set(baseId, { at: Date.now(), offers });
+	}
+
+	/** A station's board as last read by any player, if within `maxAgeMs`. */
+	board(
+		baseId: string,
+		maxAgeMs: number,
+	): { at: number; offers: Offer[] } | undefined {
+		const b = this.boards.get(baseId);
+		return b && Date.now() - b.at <= maxAgeMs ? b : undefined;
+	}
+
+	/** A player sets out to read a board: the others look elsewhere first. */
+	claimBoard(baseId: string, by: string): void {
+		this.boardClaims.set(baseId, { by, at: Date.now() });
+	}
+
+	/** Did a player other than `me` set out for this board within `ms`? */
+	boardClaimed(baseId: string, me: string, ms: number): boolean {
+		const c = this.boardClaims.get(baseId);
+		return !!c && c.by !== me && Date.now() - c.at <= ms;
 	}
 
 	/** When a station's market was last read (0 if never). */

@@ -172,9 +172,9 @@ export class MissionBot {
 	}
 	/**
 	 * Other work for when there are no missions to run (index.ts: mining).
-	 * Returns whether it took it up.
+	 * Returns whether it took it up; with `tradeOnly`, only a trade run.
 	 */
-	fallback?: () => Promise<boolean>;
+	fallback?: (tradeOnly?: boolean) => Promise<boolean>;
 	/** Whether to take new missions (off while a miner winds them down). */
 	takeJobs: () => boolean = () => true;
 	/** Flying for a mission, as of the last step. */
@@ -409,8 +409,11 @@ export class MissionBot {
 		return { systemId, baseId };
 	}
 
-	/** Why an offer is not taken, or undefined to take it. */
-	private async rejectReason(offer: Offer): Promise<string | undefined> {
+	/**
+	 * Why an offer is no job for this player whatever its goods and distance,
+	 * undefined if those decide, or null to take it as it is.
+	 */
+	private kindReason(offer: Offer): string | null | undefined {
 		if (this.skip.has(skipKey(offer))) return "given up before";
 		const gate = this.skillGates.get(this.kindOf(offer));
 		if (gate && (this.skills.get(gate.skill) ?? 0) < gate.level)
@@ -425,7 +428,7 @@ export class MissionBot {
 			if (offer.rewards.credits < this.minPay)
 				return `pays ${offer.rewards.credits}cr`;
 			// Market practice needs no destination: it is done at any market.
-			if (this.isMarketJob(offer)) return undefined;
+			if (this.isMarketJob(offer)) return null;
 		} else if (
 			this.mode === "explorer" &&
 			// From reach 1 an explorer takes ordinary deliveries and visits too.
@@ -436,7 +439,7 @@ export class MissionBot {
 			if (this.isMarketJob(offer))
 				return offer.rewards.credits < this.minPay
 					? `pays ${offer.rewards.credits}cr`
-					: undefined;
+					: null;
 			if (!/explor/i.test(offer.type)) return "not exploration";
 			const objs = offer.objectives ?? [];
 			const other = objs.find((o) => !EXPLORE_OBJECTIVE.test(o.type));
@@ -458,21 +461,68 @@ export class MissionBot {
 			return `pays ${offer.rewards.credits}cr`;
 		const objectives = offer.objectives ?? [];
 		if (!objectives.length) return "no objectives";
-
-		let units = 0;
-		let farthest = 0;
 		for (const o of objectives) {
 			if (o.target_player) return "targets a player";
 			if (!smuggling && UNSUPPORTED.test(o.type)) return `objective ${o.type}`;
+			// Goods are delivered to a station; anything else needs a system.
+			const dest = this.destOf(o);
+			if (o.item_id && !dest.baseId)
+				return `objective ${o.type} has no target station`;
+			if (!dest.systemId) return `objective ${o.type} has no destination`;
+		}
+		return undefined;
+	}
+
+	/**
+	 * Could an offer on another station's board, as some player read it, be a
+	 * job for this one? Rough, from what is known without going there; when
+	 * in doubt, yes.
+	 */
+	private mightSuit(offer: Offer, at: PoiInfo): boolean {
+		const why = this.kindReason(offer);
+		if (why !== undefined) return why === null;
+		const dist = this.memory.distances(at.systemId);
+		let units = 0;
+		let cost = 0;
+		for (const o of offer.objectives ?? []) {
+			const { systemId } = this.destOf(o);
+			if (!systemId) return false;
+			// No charted route: only the server knows.
+			if ((dist.get(systemId) ?? 0) > this.range) return false;
+			if (this.reach.level < 3 && this.memory.empire(systemId) === "")
+				return false;
+			if (!o.item_id || offer.provided_items) continue;
+			const n = (o.quantity ?? 0) - this.pilot.inCargo(o.item_id);
+			if (n <= 0) continue;
+			units += n * this.pilot.sizeOf(o.item_id);
+			const market =
+				at.baseId && this.memory.market(at.baseId, config.sourceMarketMaxAgeMs);
+			if (!market) continue;
+			const ask =
+				market.get(o.item_id)?.ask || this.sourceFor(o.item_id, n)?.ask;
+			if (!ask) return false;
+			cost += ask * n;
+		}
+		return (
+			cost < offer.rewards.credits &&
+			units <= (this.account.ship?.cargo_capacity ?? 0)
+		);
+	}
+
+	/** Why an offer is not taken, or undefined to take it. */
+	private async rejectReason(offer: Offer): Promise<string | undefined> {
+		const why = this.kindReason(offer);
+		if (why !== undefined) return why ?? undefined;
+		const objectives = offer.objectives ?? [];
+		let units = 0;
+		let farthest = 0;
+		for (const o of objectives) {
 			const dest = this.destOf(o);
 			// Goods already aboard (e.g. left from an earlier run) need no room.
 			if (o.item_id)
 				units +=
 					Math.max(0, (o.quantity ?? 0) - this.spareInCargo(o.item_id)) *
 					this.pilot.sizeOf(o.item_id);
-			// Goods are delivered to a station; anything else needs a system.
-			if (o.item_id && !dest.baseId)
-				return `objective ${o.type} has no target station`;
 			if (!dest.systemId) return `objective ${o.type} has no destination`;
 			const n = await this.jumps(dest.systemId);
 			if (n === null) return `no route to ${dest.systemId}`;
@@ -601,6 +651,10 @@ export class MissionBot {
 	 * all of it is there, but counts goods in storage at each target station.
 	 * So leave this station's goods in its storage, and hand the mission in at
 	 * the last stop. Smuggling jobs are left alone (lost cargo is debt).
+	 *
+	 * While docked at a delivery's station with its goods aboard, the server
+	 * shows it as completed, and as open again once the ship leaves: so go by
+	 * the goods, not by `completed`.
 	 */
 	private async stage(active: Active[]): Promise<void> {
 		const here = this.dockedBase;
@@ -616,15 +670,21 @@ export class MissionBot {
 			);
 			if (!elsewhere) continue;
 			for (const [i, o] of objs.entries()) {
-				if (!waiting(i) || !o.item_id || o.target_base !== here) continue;
-				const quantity = o.required - o.current;
-				if (quantity <= 0 || this.pilot.inCargo(o.item_id) < quantity) continue;
+				const key = `${m.mission_id}:${i}`;
+				if (this.staged.has(key) || !o.item_id || o.target_base !== here)
+					continue;
+				const quantity = o.required - (o.in_storage ?? 0);
+				if (quantity <= 0) {
+					this.staged.add(key);
+					continue;
+				}
+				if (this.pilot.inCargo(o.item_id) < quantity) continue;
 				try {
 					await this.account.commands.spacemolt_storage.deposit({
 						item_id: o.item_id,
 						quantity,
 					});
-					this.staged.add(`${m.mission_id}:${i}`);
+					this.staged.add(key);
 					log.info(
 						`left ${quantity} ${o.item_id} in storage at ${this.stationName(here)} for "${m.title}"; other stops remain`,
 					);
@@ -1474,26 +1534,56 @@ export class MissionBot {
 	/**
 	 * Nearest charted station in range whose board has not been read lately.
 	 * After a dry tour, "lately" stretches to `dryBoardRefreshMs` so it stops
-	 * circling the same empty boards.
+	 * circling the same empty boards. A board another player read lately is
+	 * judged from here: with nothing for this one it counts as read, and one
+	 * with a likely job comes first.
 	 */
-	private async staleBoard(): Promise<PoiInfo | undefined> {
+	private async staleBoard(active: Active[]): Promise<PoiInfo | undefined> {
 		const now = Date.now();
 		const refresh =
 			this.dryBoards >= config.dryTourBoards
 				? config.dryBoardRefreshMs
 				: config.boardRefreshMs;
-		let best: { poi: PoiInfo; n: number } | undefined;
+		const world = this.memory.world;
+		let passed = 0;
+		let best: { poi: PoiInfo; score: number } | undefined;
 		for (const poi of this.memory.pois()) {
 			if (!poi.baseId || poi.baseId === this.dockedBase) continue;
 			if (!this.memory.canDock(poi.baseId)) continue;
 			if (now - (this.boardReadAt.get(poi.baseId) ?? 0) < refresh) continue;
 			const n = await this.jumps(poi.systemId);
 			if (n === null || n > this.range) continue;
-			if (best && n >= best.n) continue;
 			if (!(await this.empireOf(poi.systemId))) continue;
-			best = { poi, n };
+			let score = n;
+			const seen = world.board(
+				poi.baseId,
+				Math.min(refresh, config.sharedBoardMs),
+			);
+			if (seen) {
+				if (!seen.offers.some((o) => this.mightSuit(o, poi))) {
+					this.boardReadAt.set(poi.baseId, seen.at);
+					this.noteBoard(0, active);
+					passed++;
+					continue;
+				}
+				score -= config.boardDetourJumps;
+			} else if (
+				world.boardClaimed(poi.baseId, this.player, config.boardClaimMs)
+			)
+				score += config.boardDetourJumps;
+			if (!best || score < best.score) best = { poi, score };
 		}
+		if (passed)
+			log.info(
+				`${passed} board(s) read by other players have nothing for it: not going there`,
+			);
+		if (best?.poi.baseId) world.claimBoard(best.poi.baseId, this.player);
 		return best?.poi;
+	}
+
+	/** Who this is, among the players sharing the world. */
+	private get player(): string {
+		return this.account.player?.username ?? this.account.id ?? "";
 	}
 
 	/** One decision: hand in, take missions, fly, explore or wait. */
@@ -1602,7 +1692,14 @@ export class MissionBot {
 			(await this.takeFallback())
 		)
 			return true;
-		const next = await this.staleBoard();
+		// A trade run in reach beats flying on to more boards.
+		if (
+			!dry &&
+			this.dryBoards >= config.tradeDryBoards &&
+			(await this.fallback?.(true))
+		)
+			return true;
+		const next = await this.staleBoard(missions.active);
 		if (next) {
 			log.info(`nothing doable here; checking the board at ${next.name}`);
 			try {

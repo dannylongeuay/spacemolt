@@ -1,6 +1,7 @@
 import type { Account } from "@spacemolt/lib";
 import { config } from "./config.ts";
 import { errMsg, log } from "./log.ts";
+import type { World } from "./memory.ts";
 
 export type Commands = Account["commands"]["spacemolt"];
 
@@ -18,6 +19,8 @@ export interface Objective {
 	type: string;
 	item_id?: string;
 	in_cargo?: number;
+	/** Units in our storage, where the server counts them. */
+	in_storage?: number;
 	system_id?: string;
 	target_base?: string;
 	target_player?: string;
@@ -96,7 +99,11 @@ export class MissionDesk {
 	/** Base each mission was accepted at, by mission id (this run). */
 	readonly acceptedAt = new Map<string, string>();
 
-	constructor(private readonly account: Account) {}
+	constructor(
+		private readonly account: Account,
+		/** Shares the boards it reads with the other players. */
+		private readonly world?: World,
+	) {}
 
 	private get s(): Commands {
 		return this.account.commands.spacemolt;
@@ -117,8 +124,11 @@ export class MissionDesk {
 		try {
 			const sc = (await this.s.get_missions()).structuredContent;
 			const fixer = (sc as { fixer?: Fixer } | undefined)?.fixer;
+			const offers = sc?.missions ?? [];
+			const here = this.account.location?.docked_at;
+			if (here && sc) this.world?.recordBoard(here, offers);
 			return {
-				offers: sc?.missions ?? [],
+				offers,
 				fixer: fixer && { debt: fixer.debt, available: fixer.available },
 			};
 		} catch (err) {

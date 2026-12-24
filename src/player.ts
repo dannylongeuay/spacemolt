@@ -89,6 +89,13 @@ export class Player {
 		await this.account.refresh().catch(() => {});
 	}
 
+	/** The server hasn't placed the ship yet: wait a moment and re-read. */
+	private async awaitPlacement(): Promise<void> {
+		log.info(`no current system yet; waiting ${config.noSystemWaitMs / 1000}s`);
+		await sleep(config.noSystemWaitMs, this.signal);
+		await this.account.refresh().catch(() => {});
+	}
+
 	async run(): Promise<void> {
 		log.info(
 			`started: ${this.profile.role}, credits ${this.credits}${this.phase === "bootstrap" ? `, bootstrapping until ${this.goal}cr` : ""}`,
@@ -101,6 +108,12 @@ export class Player {
 			if (this.ledger && Date.now() - ledgerAt >= config.ledgerEveryMs) {
 				ledgerAt = Date.now();
 				await this.ledger.sync();
+			}
+			// Not placed yet (just after login): a step now would only fail, and
+			// count against whatever it tried to do.
+			if (!this.account.location?.system_id) {
+				await this.awaitPlacement();
+				continue;
 			}
 			const started = Date.now();
 			const creditsBefore = this.credits;
@@ -131,11 +144,7 @@ export class Player {
 					(err instanceof SpacemoltError && err.code === "no_current_system") ||
 					(err instanceof Error && /no_current_system/i.test(err.message))
 				) {
-					log.info(
-						`no current system yet${code}; waiting ${config.noSystemWaitMs / 1000}s`,
-					);
-					await sleep(config.noSystemWaitMs, this.signal);
-					await this.account.refresh().catch(() => {});
+					await this.awaitPlacement();
 					continue;
 				}
 				if (transit) {

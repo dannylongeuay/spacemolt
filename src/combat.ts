@@ -22,6 +22,7 @@ import {
 	goToPoi,
 	goToSystem,
 	systemEmpire,
+	UnreachableError,
 } from "./nav.ts";
 import type { Pilot } from "./pilot.ts";
 import { bootstrapGoal, type Profile } from "./players.ts";
@@ -87,6 +88,8 @@ export class CombatBot {
 	private readonly checkedAt = new Map<string, number>();
 	/** When each station's board was last read, by base id. */
 	private readonly boardReadAt = new Map<string, number>();
+	/** Failed trips to chart a system, by system id. */
+	private readonly chartFails = new Map<string, number>();
 	/** Missions (template or mission ids) given up on. */
 	private readonly skip = new Set<string>();
 	/** Belts where hunt-mission creatures were seen, with when. */
@@ -974,7 +977,12 @@ export class CombatBot {
 			try {
 				await goToSystem(this.account, this.memory, ground.systemId);
 			} catch (err) {
-				this.skip.add(`system:${ground.systemId}`);
+				// Only a system it can't reach is ruled out at once: other errors
+				// (no position yet after a restart, a battle) pass.
+				const n = (this.chartFails.get(ground.systemId) ?? 0) + 1;
+				this.chartFails.set(ground.systemId, n);
+				if (err instanceof UnreachableError || n >= config.chartTries)
+					this.skip.add(`system:${ground.systemId}`);
 				throw err;
 			}
 			return;

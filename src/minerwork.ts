@@ -21,16 +21,21 @@ interface Missions {
 
 /**
  * A miner's work: it mines while that pays, and runs missions when every belt
- * in range was checked and none does. After `minerMissionsMs` it takes no new
+ * in range was checked and none does, or when `minerTrialMs` of mining earned
+ * less than `minerMinIncome` whatever the belts promised. After `minerMissionsMs` it takes no new
  * missions, finishes the ones it flies for, and looks at the belts again.
  */
 export class MinerWork {
 	/** Until when it takes missions; undefined while mining. */
 	private missionsUntil?: number;
+	/** The current mining trial: since when, and credits earned. */
+	private since?: number;
+	private earned = 0;
 
 	constructor(
 		private readonly miner: Miner,
 		private readonly missions: Missions,
+		private readonly credits: () => number,
 		/** Reads markets in range now and then: missions source goods there. */
 		private readonly survey: () => Promise<void> = async () => {},
 		private readonly now: () => number = Date.now,
@@ -55,21 +60,47 @@ export class MinerWork {
 			this.missionsUntil = undefined;
 			log.info("missions done for now; checking whether mining pays again");
 		}
-		if (
-			this.missionsUntil === undefined &&
-			!this.miner.hauling &&
-			this.miner.outlook() === "poor"
-		) {
+		if (this.missionsUntil === undefined) {
+			const why = this.miner.hauling ? undefined : this.whyNotMine();
+			if (!why) {
+				await this.mine();
+				return;
+			}
+			this.since = undefined;
 			this.missionsUntil = this.now() + config.minerMissionsMs;
 			log.info(
-				`no belt in range pays ${config.minerMinIncome}cr/h; running missions for ${config.minerMissionsMs / 3_600_000}h`,
+				`${why}; running missions for ${config.minerMissionsMs / 3_600_000}h`,
 			);
-		}
-		if (this.missionsUntil === undefined) {
-			await this.miner.step();
-			return;
 		}
 		await this.survey();
 		await this.missions.step();
+	}
+
+	/** Why mining doesn't pay now, or undefined if it does (or may). */
+	private whyNotMine(): string | undefined {
+		if (this.miner.outlook() === "poor")
+			return `no belt in range pays ${config.minerMinIncome}cr/h`;
+		if (this.since === undefined) return undefined;
+		const ms = this.now() - this.since;
+		if (ms < config.minerTrialMs) return undefined;
+		const rate = Math.round(this.earned / (ms / 3_600_000));
+		this.since = undefined;
+		return rate < config.minerMinIncome
+			? `mining earned only ${rate}cr/h`
+			: undefined;
+	}
+
+	/** One mining step; what it spent (upgrades, fuel) isn't held against it. */
+	private async mine(): Promise<void> {
+		if (this.since === undefined) {
+			this.since = this.now();
+			this.earned = 0;
+		}
+		const before = this.credits();
+		try {
+			await this.miner.step();
+		} finally {
+			this.earned += Math.max(0, this.credits() - before);
+		}
 	}
 }

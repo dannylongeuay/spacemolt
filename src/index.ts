@@ -196,7 +196,7 @@ for (const account of accounts) {
 	};
 	const minerWork =
 		sideMissions && role === miner
-			? new MinerWork(miner, sideMissions, survey)
+			? new MinerWork(miner, sideMissions, credits, survey)
 			: undefined;
 	const hunterWork =
 		sideMissions && role instanceof CombatBot
@@ -224,7 +224,7 @@ for (const account of accounts) {
 		miner.buyHulls = () => !fallbackMining();
 		// A mission runner with no missions to run trades for a while, else
 		// mines (and works mining contracts), instead of waiting.
-		role.fallback = async () => {
+		role.fallback = async (tradeOnly) => {
 			const minutes = config.fallbackWorkMs / 60_000;
 			if (await trader.ready()) {
 				fallbackKind = "trading";
@@ -234,7 +234,7 @@ for (const account of accounts) {
 				);
 				return true;
 			}
-			if (miningPower(account, catalog) === 0) return false;
+			if (tradeOnly || miningPower(account, catalog) === 0) return false;
 			// Mining ore nobody buys only fills storage: wait instead.
 			if (miner.oreBuyers() === false) {
 				logChanged(

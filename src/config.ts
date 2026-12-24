@@ -45,6 +45,8 @@ export const config = {
 	 */
 	minerMinIncome: 1000,
 	minerMissionsMs: 6 * 60 * 60 * 1000,
+	/** ...or when mining for this long really earned less than that. */
+	minerTrialMs: 60 * 60 * 1000,
 
 	/** Re-visit a known belt after this long even if it looked depleted. */
 	staleAfterMs: 2 * 60 * 60 * 1000,
@@ -115,6 +117,17 @@ export const config = {
 	contractOpenSlots: 2,
 	/** Re-read a station's mission board at most this often. */
 	boardRefreshMs: 10 * 60 * 1000,
+	/**
+	 * Mission runners judge a board another player read within `sharedBoardMs`
+	 * without going there. One with a likely job is worth flying
+	 * `boardDetourJumps` farther for; one another player set out for within
+	 * `boardClaimMs` counts as that much farther.
+	 */
+	sharedBoardMs: 20 * 60 * 1000,
+	boardDetourJumps: 3,
+	boardClaimMs: 5 * 60 * 1000,
+	/** Mission runner: look for a trade run after this many empty boards. */
+	tradeDryBoards: 2,
 	/**
 	 * Mission runner: after this many boards in a row with nothing doable
 	 * (and no missions it can work running), the tour is dry: its reach is at
@@ -293,6 +306,8 @@ export const config = {
 	huntMissionsMs: 6 * 60 * 60 * 1000,
 	/** Hunter: re-check a hunting ground for quarry after this long. */
 	huntRecheckMs: 20 * 60 * 1000,
+	/** Hunter: give up charting a system after this many failed trips. */
+	chartTries: 3,
 	/** Hunter: dock for repairs when the hull falls below this fraction. */
 	combatRepairBelow: 0.7,
 	/** Hunter: use a repair kit in battle below this hull fraction... */

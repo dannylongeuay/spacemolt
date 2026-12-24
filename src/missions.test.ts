@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { Account } from "@spacemolt/lib";
 import { MinerBot } from "./bot.ts";
-import type { Active } from "./desk.ts";
+import type { Active, Offer } from "./desk.ts";
 import { Memory, World } from "./memory.ts";
 import { MissionBot } from "./missions.ts";
 import { goToPoi, UnreachableError } from "./nav.ts";
@@ -270,6 +270,75 @@ describe("mission loop", () => {
 			expect(w.calls.filter((c) => c.endsWith(".abandon_mission"))).toEqual([]);
 		},
 	);
+
+	test("stores a delivery the server shows as completed only while docked there", async () => {
+		const { w, stored } = splitDelivery();
+		const read = w.handlers.get_active_missions as (a: unknown) => {
+			structuredContent: { missions: { active: Active[] } };
+		};
+		// As the live server does: done at its station with the goods aboard,
+		// open again elsewhere.
+		w.handlers.get_active_missions = (args) => {
+			const r = read(args);
+			for (const m of r.structuredContent.missions.active)
+				for (const o of m.objectives ?? []) {
+					o.completed =
+						o.target_base === w.pilot.dockedBase &&
+						w.pilot.inCargo(o.item_id as string) >= o.required;
+					o.current = o.completed ? o.required : 0;
+				}
+			return r;
+		};
+		const handIns: (string | undefined)[] = [];
+		w.handlers.complete_mission = () => {
+			handIns.push(w.pilot.dockedBase);
+			w.handlers.get_active_missions = () => ({
+				structuredContent: { missions: { active: [], max_missions: 5 } },
+			});
+			return { delta: { details: { credits_earned: 4000 } } };
+		};
+		for (let i = 0; i < 2; i++) await w.bot.tryStep();
+		expect(stored).toEqual(["copper_wiring@base_a"]);
+		expect(handIns).toEqual(["base_b"]);
+	});
+
+	const offer = (more: Record<string, unknown> = {}) =>
+		({
+			mission_id: "o1",
+			title: "Visit",
+			type: "exploration",
+			expires_in_ticks: 0,
+			rewards: { credits: 4000 },
+			objectives: [
+				{ type: "dock_at_base", system_id: "a", target_base_id: "base_a" },
+			],
+			...more,
+		}) as unknown as Offer;
+
+	test("a board another player found empty isn't visited", async () => {
+		const w = fakeWorld();
+		w.world.recordBoard("base_b", [offer({ type: "mining" })]);
+		await w.bot.tryStep();
+		expect(w.visits).toEqual([]);
+	});
+
+	test("a board another player read with a job on it is visited", async () => {
+		const w = fakeWorld();
+		w.world.recordBoard("base_b", [offer()]);
+		await w.bot.tryStep();
+		expect(w.visits).toEqual(["b"]);
+	});
+
+	test("looks for a trade run after a few empty boards", async () => {
+		const w = fakeWorld();
+		const asked: (boolean | undefined)[] = [];
+		w.bot.fallback = async (tradeOnly) => {
+			asked.push(tradeOnly);
+			return !!tradeOnly;
+		};
+		for (let i = 0; i < 3; i++) await w.bot.tryStep();
+		expect(asked[0]).toBe(true);
+	});
 
 	test("deliveries the server never takes are dropped, not flown forever", async () => {
 		const { w } = splitDelivery();

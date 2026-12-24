@@ -100,7 +100,8 @@ dropped if it can't do them, so they don't hold a slot forever.
 
 A delivery with goods for several stations is handed in at the last one:
 at each earlier stop its goods are left in that station's storage, which the
-server counts. In a mission with sequential objectives only the first open
+server counts. (The server shows such a stop as completed while the ship is
+docked there with the goods aboard, and as open again once it leaves.) In a mission with sequential objectives only the first open
 one is flown for. As a safety net, a mission that sends the ship to the same
 stop `maxFruitlessTrips` (3) times without getting any further is abandoned
 (a smuggling job is only left out until it advances, since its cargo would
@@ -230,6 +231,12 @@ A POI that isn't where it was charted (mobile stations move between systems)
 is left out for `poiGoneMs` or until a chart shows it again; with no station
 left in the system or at home, it docks at the nearest known one.
 
+Players share the boards they read: one that another player read within
+`sharedBoardMs` (20 min) is judged without going there, and counts as read
+when it has nothing for this player. A board with a likely job comes first, one another
+player is already flying to comes later. After `tradeDryBoards` (2) empty
+boards it takes a trade run if one is worth it.
+
 After `dryTourBoards` (6) boards in a row with nothing doable (mining
 contracts and market practice left from bootstrapping don't count as work),
 the tour is dry: it charts unknown systems out to its widened range first,
@@ -348,7 +355,8 @@ settles at the reach where there is work.
 For a `miner` profile. While no belt in range is expected to pay
 `minerMinIncome` (1,000cr/h) and all were checked lately, it runs missions
 instead (`src/minerwork.ts`), like a mission runner with range
-`missionJumps`, keeping its mining kit fitted. After `minerMissionsMs` (6h) it
+`missionJumps`, keeping its mining kit fitted. It does the same when `minerTrialMs` (1h) of
+mining really earned less than `minerMinIncome`. After `minerMissionsMs` (6h) it
 takes no new ones, finishes those it flies for and checks the belts again.
 
 
@@ -357,7 +365,8 @@ takes no new ones, finishes those it flies for and checks the belts again.
    expected credits per hour: measured mining speed and the belt's round trip
    to a station, times the value of the ore mix actually mined there, minus
    ores the fitted filters reject. Ore is priced at the best bid seen at a
-   station in range (`sellBidsMaxAgeMs`); ore none of those markets bids for
+   station in range (`sellBidsMaxAgeMs`), and a miner counts only as many units
+   as that bid takes, less `sellJumpCost` per jump there; ore none of those markets bids for
    is worth nothing to a miner, so it leaves that ore alone (and waits docked
    if there is no other) unless a mining contract wants it; to a bootstrapping
    player it is worth `unbidValueShare` (20%) of its last price. It

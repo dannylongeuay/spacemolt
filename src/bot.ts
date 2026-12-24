@@ -69,6 +69,9 @@ export class MinerBot {
 	private haulCheckedAt = 0;
 	/** Best bid per item at stations in range, this step (see `bestBid`). */
 	private bids?: Map<string, number>;
+	/** Stations in range and jumps from each belt's system, this step. */
+	private sellStations?: PoiInfo[];
+	private readonly sellHops = new Map<string, Map<string, number>>();
 	/**
 	 * Range beyond the profile's, grown while loads find no buyers or there
 	 * is no ore to mine (see `Reach`).
@@ -106,6 +109,7 @@ export class MinerBot {
 			(id) => this.contracts.bonus(id),
 			(id) => this.bestBid(id),
 			() => (this.bidsOnly() ? 0 : config.unbidValueShare),
+			(load, poi) => this.loadValue(load, poi),
 		);
 		this.contracts = new MiningContracts(pilot, () => this.minableOres());
 		this.shipyard = new Shipyard(
@@ -283,6 +287,9 @@ export class MinerBot {
 			else this.reach.idle();
 		}
 		this.holdFull = false;
+		// The sale used up bids: don't count on them for the next load.
+		if (sold > 0) await recordMarketPrices(this.account, this.memory);
+		this.forgetBids();
 		// Hull first, so module upgrades are judged on the ship actually flown.
 		const pickup = this.buyHulls()
 			? await this.shipyard.service().catch((err) => {
@@ -372,6 +379,9 @@ export class MinerBot {
 			mined[id] = d;
 			worth += d * this.economy.price(id);
 		}
+		const poi = poiId ? this.memory.poi(poiId) : undefined;
+		if (poi)
+			worth = this.loadValue(new Map(Object.entries(mined)), poi) ?? worth;
 		const filters = filterKey(this.economy.fitOf(this.account, power).filters);
 		if (poiId && Object.keys(mined).length)
 			this.memory.recordYield(poiId, filters, mined);
@@ -411,16 +421,10 @@ export class MinerBot {
 		let best: { poi: PoiInfo; revenue: number; score: number } | undefined;
 		if (cargo.length)
 			for (const poi of this.stationsInRange()) {
-				if (!poi.baseId) continue;
-				let revenue = 0;
-				for (const c of cargo) {
-					const b = this.memory.bid(
-						poi.baseId,
-						c.item_id,
-						config.sellBidsMaxAgeMs,
-					);
-					if (b) revenue += Math.min(c.quantity, b.quantity) * b.price;
-				}
+				const revenue = this.revenueAt(
+					poi,
+					cargo.map((c) => [c.item_id, c.quantity]),
+				);
 				const score = revenue - this.hops(poi.systemId) * config.sellJumpCost;
 				if (revenue > 0 && score > 0 && (!best || score > best.score))
 					best = { poi, revenue, score };
@@ -436,7 +440,50 @@ export class MinerBot {
 		await dockAt(this.account, this.memory, best.poi);
 	}
 
-	/** One decision: sell, re-fit, mine, explore or wait. */
+	/** What the bids seen at a station would pay for goods. */
+	private revenueAt(poi: PoiInfo, goods: Iterable<[string, number]>): number {
+		let revenue = 0;
+		for (const [id, n] of goods) {
+			const b =
+				poi.baseId && this.memory.bid(poi.baseId, id, config.sellBidsMaxAgeMs);
+			if (b) revenue += Math.min(n, b.quantity) * b.price;
+		}
+		return revenue;
+	}
+
+	/**
+	 * What a load mined at a belt fetches at the best station in range, less
+	 * `sellJumpCost` per jump there (see `dockToSell`): bids take only so many
+	 * units, so a hold of ore can be worth far less than its best price says.
+	 * Undefined unless `bidsOnly`, or when no market was read lately.
+	 */
+	private loadValue(
+		load: Map<string, number>,
+		poi: PoiInfo,
+	): number | undefined {
+		if (!this.bidsOnly() || this.bestBid("") === undefined) return undefined;
+		this.sellStations ??= this.stationsInRange();
+		let hops = this.sellHops.get(poi.systemId);
+		if (!hops) {
+			hops = this.memory.distances(poi.systemId);
+			this.sellHops.set(poi.systemId, hops);
+		}
+		let best = 0;
+		for (const st of this.sellStations) {
+			const n = hops.get(st.systemId);
+			if (n === undefined) continue;
+			best = Math.max(best, this.revenueAt(st, load) - n * config.sellJumpCost);
+		}
+		return best;
+	}
+
+	/** Drop what was cached from markets for this step. */
+	private forgetBids(): void {
+		this.bids = undefined;
+		this.sellStations = undefined;
+		this.sellHops.clear();
+	}
+
 	/**
 	 * Best bid for an item at stations in range seen within
 	 * `sellBidsMaxAgeMs`: 0 if those markets don't bid for it, undefined if
@@ -486,7 +533,7 @@ export class MinerBot {
 	 * else "poor".
 	 */
 	outlook(): "good" | "poor" | "unchecked" {
-		this.bids = undefined;
+		this.forgetBids();
 		const fit = this.economy.fitOf(
 			this.account,
 			miningPower(this.account, this.catalog),
@@ -498,18 +545,23 @@ export class MinerBot {
 	}
 
 	/**
-	 * Is any ore left at the current belt worth something: a bid in range or
-	 * an open contract? Always true unless `bidsOnly`. Goes by the deposits
+	 * Is any ore left at the current belt worth something: would a hold of it
+	 * pay for the trip to a buyer, or an open contract? Always true unless `bidsOnly`. Goes by the deposits
 	 * in view, not the ore mix mined before, which misses new deposits.
 	 */
 	private oreWanted(): boolean {
 		if (!this.bidsOnly()) return true;
-		const { filters } = this.economy.fitOf(this.account, 0);
+		const { filters, cargo } = this.economy.fitOf(this.account, 0);
+		const id = this.account.location?.poi_id;
+		const poi = id ? this.memory.poi(id) : undefined;
+		const pays = (ore: string) =>
+			(poi && this.loadValue(new Map([[ore, cargo]]), poi)) ??
+			this.economy.price(ore);
 		return (this.account.location?.resources ?? []).some(
 			(r) =>
 				(r.remaining === -1 || (r.remaining ?? 0) > 0) &&
 				!filters.has(r.item_id) &&
-				this.economy.price(r.item_id) + this.contracts.bonus(r.item_id) > 0,
+				pays(r.item_id) + this.contracts.bonus(r.item_id) > 0,
 		);
 	}
 
@@ -518,7 +570,7 @@ export class MinerBot {
 	 * no market in range was read lately (no judgement).
 	 */
 	oreBuyers(): boolean | undefined {
-		this.bids = undefined;
+		this.forgetBids();
 		const ores = this.minableOres();
 		let known = false;
 		for (const id of ores) {
@@ -530,8 +582,9 @@ export class MinerBot {
 		return known ? false : undefined;
 	}
 
+	/** One decision: sell, re-fit, mine, explore or wait. */
 	async step(): Promise<void> {
-		this.bids = undefined;
+		this.forgetBids();
 		const loc = this.account.location;
 		if (loc?.system_id && !this.memory.system(loc.system_id))
 			await chartCurrentSystem(this.account, this.memory);

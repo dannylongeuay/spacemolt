@@ -52,6 +52,8 @@ export interface PlayerPersistence {
 	saveMiningSpeed(power: number, secsPerUnit: number): Promise<void>;
 	saveRun(run: MiningRun): Promise<void>;
 	saveBoardRead(key: string, at: number): Promise<void>;
+	/** `value` is an object, by key (see `Memory.kept`). */
+	saveState(key: string, value: object): Promise<void>;
 	saveStats(s: StatsSample): Promise<void>;
 	saveActions(entries: ActionEntry[]): Promise<void>;
 }
@@ -291,6 +293,22 @@ export class PlayerStore implements PlayerPersistence {
 			INSERT INTO player_board_reads (player, key, read_at)
 			VALUES (${this.player}, ${key}, ${ts(at)})
 			ON CONFLICT (player, key) DO UPDATE SET read_at = EXCLUDED.read_at`;
+	}
+
+	async loadState(): Promise<Map<string, object>> {
+		const rows = await this.sql`
+			SELECT key, value FROM player_state WHERE player = ${this.player}`;
+		return new Map(
+			rows.map((r: { key: string; value: object }) => [r.key, r.value]),
+		);
+	}
+
+	async saveState(key: string, value: object): Promise<void> {
+		await this.sql`
+			INSERT INTO player_state (player, key, value)
+			VALUES (${this.player}, ${key}, ${this.sql.json(value)})
+			ON CONFLICT (player, key) DO UPDATE SET
+				value = EXCLUDED.value, updated_at = now()`;
 	}
 
 	async saveMiningSpeed(power: number, secsPerUnit: number): Promise<void> {

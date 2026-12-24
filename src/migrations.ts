@@ -182,6 +182,21 @@ export const migrations: { version: number; name: string; sql: string }[] = [
 			ORDER BY base_id, created_at DESC;
 		`,
 	},
+	{
+		version: 7,
+		name: "player state",
+		sql: `
+			-- What a player was up to, by key (e.g. 'reach.quarry', 'mode.hunter'),
+			-- so a restart carries on instead of finding out again.
+			CREATE TABLE player_state (
+				player     text NOT NULL,
+				key        text NOT NULL,
+				value      jsonb NOT NULL,
+				updated_at timestamptz NOT NULL DEFAULT now(),
+				PRIMARY KEY (player, key)
+			);
+		`,
+	},
 ];
 
 /** Arbitrary constant for the migration advisory lock. */

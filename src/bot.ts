@@ -76,7 +76,7 @@ export class MinerBot {
 	 * Range beyond the profile's, grown while loads find no buyers or there
 	 * is no ore to mine (see `Reach`).
 	 */
-	private readonly reach = new Reach("ore buyers", config.reachMaxLevelOther);
+	private readonly reach: Reach;
 
 	private readonly account: Account;
 	private readonly profile: Profile;
@@ -90,6 +90,11 @@ export class MinerBot {
 		miningSpeed?: Map<number, number>,
 	) {
 		const { account, profile, memory, catalog } = pilot;
+		this.reach = new Reach(
+			"ore buyers",
+			config.reachMaxLevelOther,
+			memory.kept("reach.ore"),
+		);
 		this.account = account;
 		this.profile = profile;
 		this.memory = memory;

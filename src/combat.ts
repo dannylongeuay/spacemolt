@@ -102,9 +102,14 @@ export class CombatBot {
 	/** Combat hull commissions and swaps. */
 	private readonly shipyard: Shipyard;
 	/** Range beyond the profile's, grown while there is nothing to hunt. */
-	private readonly reach = new Reach("quarry", config.reachMaxLevelOther);
+	private readonly reach: Reach;
 
 	constructor(private readonly pilot: Pilot) {
+		this.reach = new Reach(
+			"quarry",
+			config.reachMaxLevelOther,
+			pilot.memory.kept("reach.quarry"),
+		);
 		this.account = pilot.account;
 		this.profile = pilot.profile;
 		this.memory = pilot.memory;

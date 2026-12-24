@@ -1,5 +1,6 @@
 import { config } from "./config.ts";
 import { log } from "./log.ts";
+import type { Kept } from "./memory.ts";
 
 interface Hunter {
 	step(): Promise<void>;
@@ -37,8 +38,22 @@ export class HunterWork {
 		/** Reads markets in range now and then: missions source goods there. */
 		private readonly survey: () => Promise<void> = async () => {},
 		private readonly now: () => number = Date.now,
+		/** Carries the mode over a restart. */
+		private readonly kept?: Kept<{ missionsUntil: number | null }>,
 	) {
+		const until = kept?.get()?.missionsUntil;
+		if (typeof until === "number" && until > this.now()) {
+			this.missionsUntil = Math.min(until, this.now() + config.huntMissionsMs);
+			log.info(
+				`still running missions for ${((this.missionsUntil - this.now()) / 3_600_000).toFixed(1)}h, as before the restart`,
+			);
+		}
 		missions.takeJobs = () => this.now() < (this.missionsUntil ?? 0);
+	}
+
+	private setUntil(until: number | undefined): void {
+		this.missionsUntil = until;
+		this.kept?.set({ missionsUntil: until ?? null });
 	}
 
 	get onMissions(): boolean {
@@ -59,7 +74,7 @@ export class HunterWork {
 			this.now() >= this.missionsUntil &&
 			!this.missions.flying
 		) {
-			this.missionsUntil = undefined;
+			this.setUntil(undefined);
 			this.since = undefined;
 			log.info("missions done for now; hunting again");
 		}
@@ -77,7 +92,7 @@ export class HunterWork {
 				await this.step();
 				return;
 			}
-			this.missionsUntil = this.now() + config.huntMissionsMs;
+			this.setUntil(this.now() + config.huntMissionsMs);
 			log.info(
 				`hunting earned only ${rate}cr/h; running missions for ${config.huntMissionsMs / 3_600_000}h`,
 			);

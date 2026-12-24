@@ -1,5 +1,6 @@
 import { config } from "./config.ts";
 import { log } from "./log.ts";
+import type { Kept } from "./memory.ts";
 
 /** What mining would pay now: see `MinerBot.outlook`. */
 export type Outlook = "good" | "poor" | "unchecked";
@@ -39,8 +40,22 @@ export class MinerWork {
 		/** Reads markets in range now and then: missions source goods there. */
 		private readonly survey: () => Promise<void> = async () => {},
 		private readonly now: () => number = Date.now,
+		/** Carries the mode over a restart. */
+		private readonly kept?: Kept<{ missionsUntil: number | null }>,
 	) {
+		const until = kept?.get()?.missionsUntil;
+		if (typeof until === "number" && until > this.now()) {
+			this.missionsUntil = Math.min(until, this.now() + config.minerMissionsMs);
+			log.info(
+				`still running missions for ${((this.missionsUntil - this.now()) / 3_600_000).toFixed(1)}h, as before the restart`,
+			);
+		}
 		missions.takeJobs = () => this.now() < (this.missionsUntil ?? 0);
+	}
+
+	private setUntil(until: number | undefined): void {
+		this.missionsUntil = until;
+		this.kept?.set({ missionsUntil: until ?? null });
 	}
 
 	get onMissions(): boolean {
@@ -57,7 +72,7 @@ export class MinerWork {
 			this.now() >= this.missionsUntil &&
 			!this.missions.flying
 		) {
-			this.missionsUntil = undefined;
+			this.setUntil(undefined);
 			log.info("missions done for now; checking whether mining pays again");
 		}
 		if (this.missionsUntil === undefined) {
@@ -67,7 +82,7 @@ export class MinerWork {
 				return;
 			}
 			this.since = undefined;
-			this.missionsUntil = this.now() + config.minerMissionsMs;
+			this.setUntil(this.now() + config.minerMissionsMs);
 			log.info(
 				`${why}; running missions for ${config.minerMissionsMs / 3_600_000}h`,
 			);

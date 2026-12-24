@@ -99,6 +99,7 @@ async function openPlayer(player: string) {
 			miningSpeed = await own.loadMiningSpeed();
 			lastActionId = await own.loadLastActionId();
 			memory.loadBoardReads(await own.loadBoardReads());
+			memory.loadState(await own.loadState());
 			memory.attach(own);
 			log.info(`loaded ${miningSpeed.size} mining speeds`);
 		} catch (err) {
@@ -136,13 +137,14 @@ const stop = () => {
 process.on("SIGINT", stop);
 process.on("SIGTERM", stop);
 
-for (const account of accounts) {
-	const player = account.player?.username ?? account.id ?? "unknown";
+/** Set up a player's bots. */
+async function openSeat(
+	account: (typeof accounts)[number],
+	player: string,
+): Promise<void> {
 	const profile = players[player];
-	if (!profile) continue;
-	const { memory, miningSpeed, lastActionId } = await withPlayer(player, () =>
-		openPlayer(player),
-	);
+	if (!profile) return;
+	const { memory, miningSpeed, lastActionId } = await openPlayer(player);
 	// What all of this account's bots share: memory, mission slots, ...
 	const pilot = new Pilot(account, profile, memory, catalog, abort.signal);
 	// Every player can mine: miners for good, the rest to bootstrap funds.
@@ -196,11 +198,25 @@ for (const account of accounts) {
 	};
 	const minerWork =
 		sideMissions && role === miner
-			? new MinerWork(miner, sideMissions, credits, survey)
+			? new MinerWork(
+					miner,
+					sideMissions,
+					credits,
+					survey,
+					Date.now,
+					memory.kept("mode.miner"),
+				)
 			: undefined;
 	const hunterWork =
 		sideMissions && role instanceof CombatBot
-			? new HunterWork(role, sideMissions, credits, survey)
+			? new HunterWork(
+					role,
+					sideMissions,
+					credits,
+					survey,
+					Date.now,
+					memory.kept("mode.hunter"),
+				)
 			: undefined;
 	const trading = () =>
 		!!trader.plan || (fallbackKind === "trading" && Date.now() < fallbackUntil);
@@ -313,6 +329,11 @@ for (const account of accounts) {
 		run: () => withPlayer(player, () => p.run()),
 		flush: () => memory.flush(),
 	});
+}
+
+for (const account of accounts) {
+	const player = account.player?.username ?? account.id ?? "unknown";
+	await withPlayer(player, () => openSeat(account, player));
 }
 
 await Promise.all(seats.map((s) => s.run()));

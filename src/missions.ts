@@ -149,7 +149,7 @@ export class MissionBot {
 	/** Boards read in a row with nothing doable and no missions running. */
 	private dryBoards = 0;
 	/** How far afield it looks, and how picky it is (see `Reach`). */
-	readonly reach = new Reach("doable missions");
+	readonly reach: Reach;
 	/** Cargo and speed modules. */
 	private readonly outfitter: Outfitter;
 	/** What it looks for in a hull. */
@@ -189,6 +189,11 @@ export class MissionBot {
 			? pilot.profile.role
 			: "missions",
 	) {
+		this.reach = new Reach(
+			"doable missions",
+			config.reachMaxLevel,
+			pilot.memory.kept(`reach.${mode}`),
+		);
 		this.account = pilot.account;
 		this.profile = pilot.profile;
 		this.memory = pilot.memory;

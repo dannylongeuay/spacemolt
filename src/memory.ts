@@ -362,16 +362,24 @@ export class World {
 	}
 }
 
+/** A bit of a player's state that outlives a restart; see `Memory.kept`. */
+export interface Kept<T extends object> {
+	get(): Partial<T> | undefined;
+	set(value: T): void;
+}
+
 /**
  * One player's view: the shared `World`, plus what is the player's own
  * (board reads, stations that refused it docking) and a queue for its own
- * writes (mining speed, runs, board reads).
+ * writes (mining speed, runs, board reads, kept state).
  */
 export class Memory {
 	/** When this player last read each mission board, by key (e.g. "contracts:<base_id>"). */
 	private readonly boardReads = new Map<string, number>();
 	/** Stations that refused this player docking (e.g. faction outposts). */
 	private readonly noDock = new Set<string>();
+	/** State kept across restarts, by key (see `kept`). */
+	private readonly state = new Map<string, object>();
 	private readonly queue = new WriteQueue<PlayerPersistence>();
 
 	constructor(readonly world: World) {}
@@ -394,6 +402,22 @@ export class Memory {
 	/** Restore this player's board-read times from a previous run. */
 	loadBoardReads(reads: Map<string, number>): void {
 		for (const [k, at] of reads) this.boardReads.set(k, at);
+	}
+
+	/** Restore this player's state from a previous run. */
+	loadState(state: Map<string, object>): void {
+		for (const [k, v] of state) this.state.set(k, v);
+	}
+
+	/** State under `key` that a restart restores. Write it when it changes. */
+	kept<T extends object>(key: string): Kept<T> {
+		return {
+			get: () => this.state.get(key) as Partial<T> | undefined,
+			set: (value) => {
+				this.state.set(key, value);
+				this.enqueue((s) => s.saveState(key, value));
+			},
+		};
 	}
 
 	/** When a board was last read for a purpose (epoch ms), if ever. */

@@ -338,7 +338,7 @@ A player that finds nothing to do looks further afield, and gets less picky,
 the longer it lasts (`src/reach.ts`). Every `reachStepMs` (30 min) idle its
 reach rises a level, each adding `roamJumps` (2) to its range; every
 `reachDecayMs` (3h) of steady work brings it down one level again, so it
-settles at the reach where there is work.
+settles at the reach where there is work. A restart keeps the reach.
 
 - **Mission runners** (up to `reachMaxLevel`, 5: +10 jumps) are idle while
   boards have nothing doable; a dry tour starts them at level 1. From level 1
@@ -462,6 +462,8 @@ ORDER BY id;
   a bid one sees is known to the others at once, with or without a
   database. Mining speed, runs, board reads and stations that refused
   docking are per player (the game username).
+- What a player was up to is kept in `player_state`: its reach, and until when
+  a miner or hunter runs missions instead. A restart carries on from there.
 - Schema migrations live in `src/migrations.ts` and run at startup over
   `DATABASE_URL_UNPOOLED` (direct connection, advisory-locked so several bots
   can start at once). Normal queries use the pooled `DATABASE_URL`.

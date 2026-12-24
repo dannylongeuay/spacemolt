@@ -553,6 +553,54 @@ describe("trader", () => {
 		expect(await trader.find()).toBeUndefined();
 	});
 
+	test("a bid it has just filled is not planned for again", async () => {
+		for (const readable of [true, false]) {
+			const w = fakeWorld();
+			w.memory.recordMarket("base_a", [quote("gadget", 10, 0)]);
+			w.memory.recordMarket("base_b", [quote("gadget", 0, 30)]);
+			const account = w.pilot.account as unknown as {
+				location: Record<string, unknown>;
+				cargo: { item_id: string; quantity: number }[];
+			};
+			let bidQty = 40;
+			w.handlers.view_market = () => {
+				if (!readable && !bidQty) throw new Error("no reply");
+				return {
+					structuredContent: {
+						items: [
+							{
+								item_id: "gadget",
+								best_buy: bidQty ? 30 : 0,
+								best_buy_qty: bidQty,
+								buy_quantity: bidQty,
+								best_sell: 0,
+								sell_quantity: 0,
+							},
+						],
+					},
+				};
+			};
+			w.handlers.sell = () => {
+				bidQty = 0;
+				account.cargo = [];
+				return { structuredContent: {} };
+			};
+			const trader = new Trader(w.pilot, { range: () => 2, budget: () => 400 });
+			const plan = await trader.find();
+			if (!plan) throw new Error("no plan");
+			trader.plan = { ...plan, loaded: true };
+			account.location = {
+				system_id: "b",
+				docked_at: "base_b",
+				poi_id: "st_b",
+			};
+			account.cargo = [{ item_id: "gadget", quantity: 40 }];
+			await trader.step();
+			expect(w.calls).toContain("spacemolt.sell");
+			expect(await trader.find()).toBeUndefined();
+		}
+	});
+
 	test("no budget: hauls stored goods only", async () => {
 		const w = fakeWorld();
 		w.memory.recordMarket("base_a", [quote("gadget", 10, 0)]);

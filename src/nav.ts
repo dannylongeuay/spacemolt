@@ -51,7 +51,9 @@ const MAX_FUEL_STOPS = 6;
 /**
  * Jump (possibly multi-hop) to a system. A route longer than the tank lasts
  * is flown in legs, refuelling at charted stations on the way; with none
- * within reach it throws `UnreachableError`.
+ * within reach it throws `UnreachableError`. Flying to a POI on arrival takes
+ * fuel too, so it refuels on the way rather than arrive with less than
+ * `arrivalFuel`; when it can't, it goes anyway (`goToPoi` calls a tow).
  */
 export async function goToSystem(
 	account: Account,
@@ -67,17 +69,34 @@ export async function goToSystem(
 		return plan;
 	};
 	let plan = await route(systemId);
-	for (let stops = 0; plan.estimated_fuel > plan.fuel_available; stops++) {
+	for (
+		let stops = 0;
+		plan.estimated_fuel + arrivalFuel(plan) > plan.fuel_available;
+		stops++
+	) {
 		const here = account.location?.system_id;
+		// Enough for the jumps, only short of the reserve?
+		const tight = plan.estimated_fuel <= plan.fuel_available;
 		const full = plan.fuel_available >= (account.ship?.max_fuel ?? 0);
-		const stop = fuelStop(memory, plan, systemId);
+		const stop = fuelStop(memory, plan, systemId, tight);
+		const stationHere = here ? memory.stationsIn(here)[0] : undefined;
+		if (tight && (stops >= MAX_FUEL_STOPS || (!stop && (full || !stationHere))))
+			break;
 		if (stops >= MAX_FUEL_STOPS || (full && !stop))
 			throw new UnreachableError(
 				`not enough fuel to reach ${systemId}: it takes ${plan.estimated_fuel}, the ship has ${plan.fuel_available}, and no known station on the way is in reach`,
 			);
-		if (!full && ((here && memory.stationsIn(here)[0]) || !stop)) {
+		if (!full && (stationHere || !stop)) {
 			// Short of fuel: refuel here if there is a station, else get towed.
-			await refuelOrTow(account, memory);
+			try {
+				await refuelOrTow(account, memory);
+			} catch (err) {
+				// E.g. a station that sells no fuel: the jumps are covered.
+				if (!tight) throw err;
+				log.info(`no refuel before leaving (${errMsg(err)}); going anyway`);
+				await ensureUndocked(account);
+				break;
+			}
 		} else if (stop) {
 			log.info(
 				`${systemId} takes ${plan.estimated_fuel} fuel (have ${plan.fuel_available}): refuelling at ${stop.name} on the way`,
@@ -110,10 +129,16 @@ async function jumpAlong(
 	}
 }
 
+/** Fuel to have left on arrival, for the flight to a station there. */
+const arrivalFuel = (plan: { fuel_per_jump: number }): number =>
+	config.arrivalFuelJumps * plan.fuel_per_jump;
+
 /**
  * Where to refuel on a route longer than the fuel lasts: of the charted
  * stations within reach (on the route, or a detour off it), the one that
  * leaves the fewest jumps to go. Never one that gets the ship no closer.
+ * One reached with `arrivalFuel` to spare is preferred to any other
+ * (`safeOnly`: is the only kind that counts).
  */
 export function fuelStop(
 	memory: Memory,
@@ -123,36 +148,40 @@ export function fuelStop(
 		fuel_available: number;
 	},
 	systemId: string,
+	safeOnly = false,
 ): PoiInfo | undefined {
 	const total = plan.route.length - 1;
 	const start = plan.route[0]?.system_id;
 	if (!start || total < 1) return undefined;
-	const reach = Math.floor(
-		plan.fuel_available / Math.max(plan.fuel_per_jump, 1),
-	);
+	const jumps = (fuel: number) =>
+		Math.floor(fuel / Math.max(plan.fuel_per_jump, 1));
+	const reach = jumps(plan.fuel_available);
+	const safe = jumps(plan.fuel_available - arrivalFuel(plan));
 	const away = memory.distances(start, reach);
 	const toGo = memory.distances(systemId);
 	for (const [i, hop] of plan.route.entries()) {
 		away.set(hop.system_id, i);
 		toGo.set(hop.system_id, total - i);
 	}
-	let best: { poi: PoiInfo; left: number; n: number } | undefined;
+	type Stop = { poi: PoiInfo; left: number; n: number };
+	let best: Stop | undefined;
+	let bestSafe: Stop | undefined;
+	const better = (left: number, n: number, than?: Stop) =>
+		!than || left < than.left || (left === than.left && n < than.n);
 	for (const [id, n] of away) {
 		const left = toGo.get(id);
 		if (n < 1 || n > reach || left === undefined || left >= total) continue;
-		if (best && (left > best.left || (left === best.left && n >= best.n)))
-			continue;
 		const poi = memory.stationsIn(id)[0];
-		if (poi) best = { poi, left, n };
+		if (!poi) continue;
+		if (better(left, n, best)) best = { poi, left, n };
+		if (n <= safe && better(left, n, bestSafe)) bestSafe = { poi, left, n };
 	}
-	return best?.poi;
+	return (safeOnly ? bestSafe : (bestSafe ?? best))?.poi;
 }
 
 /**
  * Out of fuel for the next jump: dock at a station in this system and
- * refuel, or, with none here, call a Salvage Authority tow (a fee; the tug
- * docks the ship at the nearest station selling fuel after about 5
- * minutes, provided it stays put) and refuel there.
+ * refuel, or, with none here or no fuel left to fly to it, get towed.
  */
 async function refuelOrTow(account: Account, memory: Memory): Promise<void> {
 	const s = account.commands.spacemolt;
@@ -162,29 +191,46 @@ async function refuelOrTow(account: Account, memory: Memory): Promise<void> {
 		log.warn(`low on fuel: refuelling at ${station.name}`);
 		if (account.location?.poi_id !== station.id) {
 			log.info(`travelling to ${station.name}`);
-			await s.travel({ id: station.id }).catch(async (err) => {
+			try {
+				await s.travel({ id: station.id });
+			} catch (err) {
+				if (outOfFuel(err)) return towAndRefuel(account, memory);
 				if (!(await alreadyThere(account, err))) throw err;
-			});
+			}
 		}
 		await dockAt(account, memory, station);
 	} else if (!account.location?.docked_at) {
-		const r = (await s.distress_signal({ distress_type: "tow" })).delta
-			?.details;
-		const wait = (r?.tow_arrives_seconds ?? 300) + 20;
-		log.warn(
-			`out of fuel with no station here: called a tow (${r?.message ?? "no reply"}); waiting ${wait}s`,
-		);
-		await sleep(wait * 1000);
-		// The tow moves the ship without updating the cached state: re-read
-		// it (a few times, in case the tug is late).
-		for (let i = 0; i < 6 && !account.location?.docked_at; i++) {
-			if (i) await sleep(15_000);
-			await account.refresh().catch(() => {});
-		}
-		if (!account.location?.docked_at)
-			throw new Error("the tow didn't arrive; still stranded");
-		log.info(`towed to ${account.location.docked_at}`);
+		return towAndRefuel(account, memory);
 	}
+	await refuel(account, memory);
+}
+
+const outOfFuel = (err: unknown): boolean =>
+	(err as { code?: string }).code === "no_fuel";
+
+/**
+ * Call a Salvage Authority tow (a fee; the tug docks the ship at the nearest
+ * public station selling fuel after about 5 minutes, provided it stays put)
+ * and refuel there.
+ */
+async function towAndRefuel(account: Account, memory: Memory): Promise<void> {
+	const r = (
+		await account.commands.spacemolt.distress_signal({ distress_type: "tow" })
+	).delta?.details;
+	const wait = (r?.tow_arrives_seconds ?? 300) + 20;
+	log.warn(
+		`out of fuel: called a tow (${r?.message ?? "no reply"}); waiting ${wait}s`,
+	);
+	await sleep(wait * 1000);
+	// The tow moves the ship without updating the cached state: re-read
+	// it (a few times, in case the tug is late).
+	for (let i = 0; i < 6 && !account.location?.docked_at; i++) {
+		if (i) await sleep(15_000);
+		await account.refresh().catch(() => {});
+	}
+	if (!account.location?.docked_at)
+		throw new Error("the tow didn't arrive; still stranded");
+	log.info(`towed to ${account.location.docked_at}`);
 	await refuel(account, memory);
 }
 
@@ -243,11 +289,15 @@ async function alreadyThere(account: Account, err: unknown): Promise<boolean> {
 /** A POI wasn't where it was charted (a mobile station that moved on). */
 export class PoiGoneError extends Error {}
 
-/** Travel to a POI (jumping systems first when needed). */
+/**
+ * Travel to a POI (jumping systems first when needed). Without the fuel for
+ * the last flight it is towed to a station, refuels and sets off again, once.
+ */
 export async function goToPoi(
 	account: Account,
 	memory: Memory,
 	poiId: string,
+	towed = false,
 ): Promise<void> {
 	const poi = memory.poi(poiId);
 	if (poi && poi.systemId !== account.location?.system_id)
@@ -259,6 +309,10 @@ export async function goToPoi(
 		await account.commands.spacemolt.travel({ id: poiId });
 	} catch (err) {
 		if (await alreadyThere(account, err)) return;
+		if (outOfFuel(err) && !towed) {
+			await towAndRefuel(account, memory);
+			return goToPoi(account, memory, poiId, true);
+		}
 		// A mobile station moves between systems: stop picking it here until
 		// a chart shows where it went.
 		if ((err as { code?: string }).code === "invalid_poi") {

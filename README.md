@@ -219,9 +219,11 @@ when buying and when handing in. Goods with a catalog value of at least
 they're listed instead.
 
 Every player short of fuel for a jump refuels at a station in the system it
-is in, or, with none there, calls a Salvage Authority tow (`distress_signal`
+is in, or, with none there or no fuel left to fly to it, calls a Salvage Authority tow (`distress_signal`
 type `tow`: a fee, and about 5 minutes waiting in place) and refuels where
-the tug docks it. A route longer than a full tank lasts is flown in legs,
+the tug docks it. In-system flights take fuel too, so a route that would
+leave under `arrivalFuelJumps` (one jump's worth) also gets a fuel stop, where
+there is one. A route longer than a full tank lasts is flown in legs,
 refuelling at charted stations on the way (or a short detour off it); when
 none is in reach, a mission runner abandons the mission (a smuggling job is
 left out instead) and leaves boards and systems there alone. The hunter also heads back to dock below

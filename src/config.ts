@@ -14,6 +14,11 @@ export const config = {
 	 */
 	fuelPriceMargin: 0.25,
 	fuelReserve: 0.5,
+	/**
+	 * Fuel to arrive in a system with, in jumps' worth: the flight to a station
+	 * there takes some too. A route that leaves less gets a fuel stop.
+	 */
+	arrivalFuelJumps: 1,
 	/** Repair when docked and hull is below this fraction. */
 	repairBelow: 1,
 

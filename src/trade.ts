@@ -10,7 +10,8 @@ export type Catalog = Awaited<ReturnType<SpacemoltClient["catalog"]>>;
  * into buy orders at whatever they pay. What bids can't absorb is listed as
  * one sell order per item (never stacked on an order we already have), and
  * anything beyond that is put in station storage so the hold is free.
- * Returns how many units sold into bids.
+ * Returns how many units sold into bids; after a sale the market is read
+ * again, as the bids it filled are gone.
  */
 export async function sellCargo(
 	account: Account,
@@ -95,6 +96,7 @@ export async function sellCargo(
 			});
 		}
 	}
+	if (soldUnits > 0) await readMarket(account, memory);
 	return soldUnits;
 }
 

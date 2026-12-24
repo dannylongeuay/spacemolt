@@ -367,6 +367,18 @@ export class Trader {
 				`trade: sold ${qty} ${p.itemId} at ${p.to.name} for ${earned}cr (+${Math.round(earned - qty * p.buyAt)}cr on cost)`,
 			);
 			this.memory.recordPrice(p.itemId, q.bid);
+			// The sale used up bids: the next plan must not count on them. If
+			// the market can't be read, assume this one is gone.
+			const base = p.to.baseId as string;
+			const after = await readMarket(this.account, this.memory);
+			const old = this.memory.market(base, Number.POSITIVE_INFINITY);
+			if (!after && old)
+				this.memory.recordMarket(
+					base,
+					[...old.values()].map((x) =>
+						x.itemId === p.itemId ? { ...x, bid: 0, bidQty: 0 } : x,
+					),
+				);
 		}
 		if (this.pilot.inCargo(p.itemId) > 0) {
 			log.info(`trade: the bid at ${p.to.name} is gone; listing the rest`);

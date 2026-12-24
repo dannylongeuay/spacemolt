@@ -1,10 +1,10 @@
 import { expect, test } from "bun:test";
 import type { Account } from "@spacemolt/lib";
 import { Memory, World } from "./memory.ts";
-import { goToSystem, UnreachableError } from "./nav.ts";
+import { goToPoi, goToSystem, UnreachableError } from "./nav.ts";
 
 /** Systems s0..s9 in a line, 10 fuel a jump, tank 40, stations as given. */
-function line(stations: number[], fuel = 40) {
+function line(stations: number[], fuel = 40, towTo?: number) {
 	const world = new World();
 	for (let i = 0; i < 10; i++)
 		world.recordSystem(
@@ -57,6 +57,10 @@ function line(stations: number[], fuel = 40) {
 			location.poi_id = undefined;
 		},
 		travel: async ({ id }: { id: string }) => {
+			if (ship.fuel <= 0)
+				throw Object.assign(new Error("Insufficient fuel"), {
+					code: "no_fuel",
+				});
 			location.poi_id = id;
 		},
 		dock: async () => {
@@ -73,7 +77,12 @@ function line(stations: number[], fuel = 40) {
 			return {};
 		},
 		distress_signal: async () => {
-			throw new Error("called a tow");
+			if (towTo === undefined) throw new Error("called a tow");
+			calls.push(`tow to ${towTo}`);
+			location.system_id = `s${towTo}`;
+			location.poi_id = `st${towTo}`;
+			location.docked_at = `base${towTo}`;
+			return { delta: { details: { tow_arrives_seconds: -20 } } };
 		},
 	};
 	const account = {
@@ -89,7 +98,8 @@ test("refuels on the way when the route is longer than a tank", async () => {
 	const w = line([0, 2, 4, 7]);
 	await goToSystem(w.account, w.memory, "s9");
 	expect(w.location.system_id).toBe("s9");
-	expect(w.calls).toEqual(["dock 4", "dock 7"]);
+	// Not at 4, which it would reach with nothing left to fly to the station.
+	expect(w.calls).toEqual(["dock 2", "dock 4", "dock 7"]);
 });
 
 test("gives up at once with a full tank and no station in reach", async () => {
@@ -104,4 +114,26 @@ test("short of fuel, fills up here first", async () => {
 	const w = line([0, 4], 10);
 	await goToSystem(w.account, w.memory, "s4");
 	expect(w.calls).toEqual(["dock 0"]);
+});
+
+test("a tank that just covers the jumps is still enough without a stop", async () => {
+	const w = line([4]);
+	await goToSystem(w.account, w.memory, "s4");
+	expect(w.location.system_id).toBe("s4");
+	expect(w.calls).toEqual([]);
+});
+
+test("tops up first when it would arrive with an empty tank", async () => {
+	const w = line([0, 2], 20);
+	await goToPoi(w.account, w.memory, "st2");
+	expect(w.location.poi_id).toBe("st2");
+	expect(w.calls).toEqual(["dock 0"]);
+});
+
+test("too little fuel for the last flight: towed, refuels, goes on", async () => {
+	const w = line([0, 3], 0, 3);
+	await goToPoi(w.account, w.memory, "st0");
+	expect(w.calls).toEqual(["tow to 3"]);
+	expect(w.location.poi_id).toBe("st0");
+	expect(w.location.system_id).toBe("s0");
 });

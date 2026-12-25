@@ -144,6 +144,26 @@ export const config = {
 	boardTripJumps: 30,
 	boardTripMs: 30 * 60 * 1000,
 	boardTripMinProfit: 5000,
+	/**
+	 * Mission runner on a dry tour (below): after flying to `dryTourBoards`
+	 * more boards for nothing it rests this long at the station in
+	 * `restTripJumps` where players found most jobs, instead of touring on. (On
+	 * 2026-12-25 Solo burned 40,000cr of fuel on 298 boards, 23 with a job.)
+	 * Known jobs clearing `restMinProfit`, trade runs and new jobs on the
+	 * board there end the wait.
+	 */
+	restMs: 40 * 60 * 1000,
+	restTripJumps: 5,
+	restMinProfit: 1000,
+	/**
+	 * What accepting a mission was seen to cost, by template: the board doesn't
+	 * say. Charges paid since are added (see `World.recordCharge`).
+	 */
+	missionCharges: {
+		federation_payment: 23_830,
+		sensor_data_exchange: 4_305,
+		perfectly_legal_goods: 856,
+	} as Record<string, number>,
 	/** Mission runner: look for a trade run after this many empty boards. */
 	tradeDryBoards: 2,
 	/**
@@ -262,6 +282,12 @@ export const config = {
 	tradeJumpCost: 100,
 	tradeMinProfit: 500,
 	tradeBudgetShare: 0.25,
+	/**
+	 * Goods bought to trade aren't sold for less than this share of their cost
+	 * for `costFloorMs`: they go to a better bid in range, or are listed.
+	 */
+	costFloorShare: 0.9,
+	costFloorMs: 3 * 24 * 60 * 60 * 1000,
 	/**
 	 * Mission runners survey markets ahead of need: every `tradeSurveyMs`
 	 * (while docked) they read up to `tradeSurveyReads` stale markets in range.

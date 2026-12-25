@@ -218,6 +218,10 @@ when buying and when handing in. Goods with a catalog value of at least
 `bidFloorValue` are never sold into bids paying under `bidFloorShare` of it:
 they're listed instead.
 
+Some missions charge credits on acceptance, which the board doesn't say. What
+a player is charged is remembered by template for all players (also over a
+restart, starting from `missionCharges`) and counts as a cost of the job.
+
 Every player short of fuel for a jump refuels at a station in the system it
 is in, or, with none there or no fuel left to fly to it, calls a Salvage Authority tow (`distress_signal`
 type `tow`: a fee, and about 5 minutes waiting in place) and refuels where
@@ -244,6 +248,10 @@ its range: it flies up to `boardTripJumps` (30) to a board another player read
 within `sharedBoardMs`, at most every `boardTripMs` (30 min), when the jobs it
 could take there should clear `boardTripMinProfit` after their goods and
 `tradeJumpCost` per jump. It then works from there.
+When a dry tour goes on for `dryTourBoards` more boards, it rests for `restMs`
+(40 min) at the station within `restTripJumps` where players found most jobs,
+instead of burning fuel: it re-reads that board, and leaves for a job another
+player saw (clearing `restMinProfit`) or a trade run.
 
 After `dryTourBoards` (6) boards in a row with nothing doable (mining
 contracts and market practice left from bootstrapping don't count as work),
@@ -309,6 +317,10 @@ step flies one leg: buy (re-checking the ask on arrival) or withdraw, then
 sell into the bid; anything the bid no longer takes is listed or stored.
 When no run is worth it, it logs why (markets read, spreads, budget, and the
 best run short of the threshold).
+
+The bid is read again just before buying. If it is gone on arrival, the goods
+go to another bid in range (twice at most) or are listed: for `costFloorMs`
+(3 days) they aren't sold under `costFloorShare` (90%) of what they cost.
 
 Mission runners also **survey** markets ahead of need: every
 `tradeSurveyMs` (10 min) they read up to `tradeSurveyReads` (4) markets in

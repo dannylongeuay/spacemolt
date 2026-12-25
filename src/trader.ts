@@ -23,7 +23,11 @@ export interface TradePlan {
 	jumps: number;
 	/** The goods are aboard: next stop is `to`. */
 	loaded: boolean;
+	/** Times it was sent on to another station because the bid was gone. */
+	reroutes?: number;
 }
+
+const MAX_REROUTES = 2;
 
 export interface TraderOptions {
 	/** Jumps from here it trades within. */
@@ -243,6 +247,7 @@ export class Trader {
 				for (const b of stations) {
 					const qB = markets.get(b.poi.baseId as string)?.get(itemId);
 					if (!qB || qB.bid <= 0) continue;
+					if (qB.bid < this.memory.costFloor(itemId)) continue;
 					const qty = Math.min(have, qB.bidQty, room(itemId));
 					if (qty <= 0) continue;
 					consider(
@@ -321,9 +326,15 @@ export class Trader {
 			// the same plan again at once, thousands of times over.)
 			if (!market) throw new Error(`can't read the market at ${p.from.name}`);
 			const q = market.find((x) => x.itemId === p.itemId);
+			// The bid may be gone since it was read: look again before paying.
+			const there = (
+				await readMarket(this.account, this.memory, p.to.baseId)
+			)?.find((x) => x.itemId === p.itemId);
+			if (there) p.sellAt = there.bid;
 			const qty = Math.min(
 				p.qty,
 				room,
+				there ? there.bidQty : p.qty,
 				q?.askQty ?? 0,
 				q && q.ask > 0 ? Math.floor(this.opts.budget() / q.ask) : 0,
 			);
@@ -340,6 +351,8 @@ export class Trader {
 				return;
 			}
 			await this.pilot.s.buy({ id: p.itemId, quantity: qty });
+			p.buyAt = q.ask;
+			this.memory.recordCost(p.itemId, q.ask);
 		}
 		const got = this.pilot.inCargo(p.itemId) - before;
 		if (got <= 0) {
@@ -354,7 +367,45 @@ export class Trader {
 		p.loaded = true;
 	}
 
-	/** At `to`: sell into bids; whatever they don't take is listed or stored. */
+	/**
+	 * The bid at `to` fell below what the goods cost: where in range to take
+	 * them instead, if a bid there covers that and the trip. At most
+	 * `MAX_REROUTES` times a run.
+	 */
+	private async reroute(
+		p: TradePlan,
+		have: number,
+	): Promise<TradePlan | undefined> {
+		if ((p.reroutes ?? 0) >= MAX_REROUTES) return undefined;
+		const floor = this.memory.costFloor(p.itemId);
+		let best: { poi: PoiInfo; n: number; bid: number; net: number } | undefined;
+		for (const { poi, n } of this.stations()) {
+			if (poi.baseId === p.to.baseId) continue;
+			const q = (await this.marketOf(poi.baseId as string))?.get(p.itemId);
+			if (!q || q.bid < floor || q.bidQty <= 0) continue;
+			const net = Math.min(have, q.bidQty) * q.bid - n * config.tradeJumpCost;
+			if (net > 0 && (!best || net > best.net))
+				best = { poi, n, bid: q.bid, net };
+		}
+		if (!best) return undefined;
+		log.info(
+			`trade: the bid for ${p.itemId} at ${p.to.name} is gone; taking them to ${best.poi.name} (${best.bid}cr, ${best.n} jump(s))`,
+		);
+		return {
+			...p,
+			from: p.to,
+			to: best.poi,
+			sellAt: best.bid,
+			qty: have,
+			jumps: best.n,
+			reroutes: (p.reroutes ?? 0) + 1,
+		};
+	}
+
+	/**
+	 * At `to`: sell into bids near or above what the goods cost; the rest goes
+	 * to a better bid, or is listed or stored.
+	 */
 	private async deliver(p: TradePlan): Promise<void> {
 		await this.dockAt(p.to);
 		this.plan = undefined;
@@ -363,7 +414,10 @@ export class Trader {
 			(x) => x.itemId === p.itemId,
 		);
 		const qty = Math.min(have, q?.bidQty ?? 0);
-		if (q && qty > 0 && q.bid > 0) {
+		if (have > 0 && (q?.bid ?? 0) < this.memory.costFloor(p.itemId)) {
+			this.plan = await this.reroute(p, have);
+			if (this.plan) return;
+		} else if (q && qty > 0 && q.bid > 0) {
 			const r = await this.pilot.s.sell({ id: p.itemId, quantity: qty });
 			const earned = r.delta?.details?.total_earned ?? qty * q.bid;
 			log.info(
@@ -384,7 +438,7 @@ export class Trader {
 				);
 		}
 		if (this.pilot.inCargo(p.itemId) > 0) {
-			log.info(`trade: the bid at ${p.to.name} is gone; listing the rest`);
+			log.info(`trade: no good bid left at ${p.to.name}; listing the rest`);
 			const keep = new Set(
 				(this.account.cargo ?? [])
 					.map((c) => c.item_id)

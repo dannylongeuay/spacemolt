@@ -120,6 +120,8 @@ export class World {
 	>();
 	/** Mission boards as last read by any player (not persisted). */
 	private readonly boards = new Map<string, { at: number; offers: Offer[] }>();
+	private readonly charges = new Map<string, number>();
+	private readonly jobs = new Map<string, number>();
 	/** Who last set out to read a board, by base id. */
 	private readonly boardClaims = new Map<string, { by: string; at: number }>();
 	private readonly queue = new WriteQueue<WorldPersistence>();
@@ -277,6 +279,27 @@ export class World {
 		this.boards.set(baseId, { at: Date.now(), offers });
 	}
 
+	/** Accepting a mission cost this much: what the players expect it to. */
+	recordCharge(template: string, credits: number): void {
+		this.charges.set(template, Math.max(credits, this.charge(template)));
+	}
+
+	/** What accepting a mission is known to cost, by template id. */
+	charge(template?: string): number {
+		if (!template) return 0;
+		return this.charges.get(template) ?? config.missionCharges[template] ?? 0;
+	}
+
+	/** A player took a job from this board. */
+	recordJob(baseId: string): void {
+		this.jobs.set(baseId, this.jobsAt(baseId) + 1);
+	}
+
+	/** Jobs players took from this board since the start. */
+	jobsAt(baseId: string): number {
+		return this.jobs.get(baseId) ?? 0;
+	}
+
 	/** A player took a one-off offer: it is off the board for the others. */
 	takeOffer(baseId: string, missionId: string): void {
 		const b = this.boards.get(baseId);
@@ -412,6 +435,46 @@ export class Memory {
 	/** Restore this player's state from a previous run. */
 	loadState(state: Map<string, object>): void {
 		for (const [k, v] of state) this.state.set(k, v);
+		for (const [id, n] of Object.entries(this.charges.get() ?? {}))
+			if (typeof n === "number") this.world.recordCharge(id, n);
+	}
+
+	private get charges(): Kept<Record<string, number>> {
+		return this.kept("charges");
+	}
+
+	/** This player paid to accept a mission: remember it, for all players. */
+	recordCharge(template: string, credits: number): void {
+		this.world.recordCharge(template, credits);
+		this.charges.set({
+			...(this.charges.get() as Record<string, number> | undefined),
+			[template]: this.world.charge(template),
+		});
+	}
+
+	private get costs(): Kept<Record<string, { each: number; at: number }>> {
+		return this.kept("costs");
+	}
+
+	/** This player bought goods to trade, at this price each. */
+	recordCost(itemId: string, each: number): void {
+		const now = Date.now();
+		const recent = Object.entries(this.costs.get() ?? {}).filter(
+			(e): e is [string, { each: number; at: number }] =>
+				!!e[1] && now - e[1].at < config.costFloorMs,
+		);
+		this.costs.set({
+			...Object.fromEntries(recent),
+			[itemId]: { each, at: now },
+		});
+	}
+
+	/** Least to sell an item for: near what it cost, if bought to trade lately. */
+	costFloor(itemId: string): number {
+		const c = this.costs.get()?.[itemId];
+		return c && Date.now() - c.at < config.costFloorMs
+			? c.each * config.costFloorShare
+			: 0;
 	}
 
 	/** State under `key` that a restart restores. Write it when it changes. */

@@ -176,6 +176,7 @@ export class MissionDesk {
 			const missionId = r?.mission_id ?? id;
 			const here = this.account.location?.docked_at;
 			if (here) this.acceptedAt.set(missionId, here);
+			if (here) this.world?.recordJob(here);
 			if (here && typeof offer !== "string" && !offer.template_id)
 				this.world?.takeOffer(here, offer.mission_id);
 			return { missionId };

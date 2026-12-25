@@ -614,6 +614,97 @@ describe("trader", () => {
 		expect(w.calls).not.toContain("spacemolt.buy");
 	});
 
+	/** Docked at b with 20 gadgets bought at 100 for a bid now at 5. */
+	const letDown = (bidAtA: number) => {
+		const w = fakeWorld();
+		const item = (bid: number, ask: number) => ({
+			structuredContent: {
+				items: [
+					{
+						item_id: "gadget",
+						best_buy: bid,
+						best_buy_qty: 50,
+						buy_quantity: 50,
+						best_sell: ask,
+						sell_quantity: ask ? 50 : 0,
+					},
+				],
+			},
+		});
+		w.handlers.view_market = (args) =>
+			(args as { base_id?: string }).base_id === "base_a"
+				? item(bidAtA, 0)
+				: item(5, 0);
+		const listed: { price_each: number; quantity: number }[] = [];
+		w.handlers.create_sell_order = (args) => {
+			listed.push(args as { price_each: number; quantity: number });
+			return { structuredContent: {} };
+		};
+		const account = w.pilot.account as unknown as {
+			location: Record<string, unknown>;
+			cargo: { item_id: string; quantity: number }[];
+		};
+		account.location = { system_id: "b", docked_at: "base_b", poi_id: "st_b" };
+		account.cargo = [{ item_id: "gadget", quantity: 20 }];
+		w.memory.recordCost("gadget", 100);
+		const poi = (s: string) => {
+			const p = w.memory.stationOfBase(`base_${s}`);
+			if (!p) throw new Error("no station");
+			return p;
+		};
+		const trader = new Trader(w.pilot, { range: () => 2, budget: () => 0 });
+		trader.plan = {
+			itemId: "gadget",
+			qty: 20,
+			from: poi("a"),
+			to: poi("b"),
+			source: "market",
+			buyAt: 100,
+			sellAt: 120,
+			profit: 300,
+			jumps: 1,
+			loaded: true,
+		};
+		return { w, trader, listed };
+	};
+
+	test("the bid is gone on arrival: takes the goods to a better one", async () => {
+		const { w, trader, listed } = letDown(110);
+		await trader.step();
+		expect(trader.plan?.to.baseId).toBe("base_a");
+		expect(trader.plan?.loaded).toBe(true);
+		expect(w.calls).not.toContain("spacemolt.sell");
+		expect(listed).toEqual([]);
+	});
+
+	test("no good bid anywhere: lists the goods, not under cost", async () => {
+		const { w, trader, listed } = letDown(20);
+		await trader.step();
+		expect(trader.plan).toBeUndefined();
+		expect(w.calls).not.toContain("spacemolt.sell");
+		expect(listed.map((o) => [o.quantity, o.price_each])).toEqual([[20, 90]]);
+	});
+
+	test("looks at the bid again before buying", async () => {
+		const w = fakeWorld();
+		w.memory.recordMarket("base_a", [quote("gadget", 10, 0)]);
+		w.memory.recordMarket("base_b", [quote("gadget", 0, 30)]);
+		const trader = new Trader(w.pilot, { range: () => 2, budget: () => 400 });
+		expect(await trader.ready()).toBe(true);
+		w.handlers.view_market = (args) => ({
+			structuredContent: {
+				items: [
+					(args as { base_id?: string }).base_id
+						? { item_id: "gadget", best_buy: 1, buy_quantity: 50 }
+						: { item_id: "gadget", best_sell: 10, sell_quantity: 50 },
+				],
+			},
+		});
+		await trader.step();
+		expect(trader.plan).toBeUndefined();
+		expect(w.calls).not.toContain("spacemolt.buy");
+	});
+
 	test("no budget: hauls stored goods only", async () => {
 		const w = fakeWorld();
 		w.memory.recordMarket("base_a", [quote("gadget", 10, 0)]);
@@ -942,6 +1033,53 @@ describe("a good board beyond its range", () => {
 		await w.bot.tryStep();
 		expect(w.visits).not.toContain("c9");
 	});
+});
+
+test("a mission that costs more to accept than it pays is passed on by all", async () => {
+	const w = fakeWorld();
+	const account = w.pilot.account as unknown as { credits: number };
+	const offer = {
+		mission_id: "m1",
+		template_id: "toll_job",
+		title: "Toll Job",
+		type: "delivery",
+		rewards: { credits: 8000 },
+		expires_in_ticks: 0,
+		objectives: [{ type: "dock_at_base", system_id: "b" }],
+	} as unknown as Offer;
+	w.handlers.accept_mission = () => {
+		account.credits -= 9000;
+		return { delta: { details: { mission_id: "m1" } } };
+	};
+	const bot = w.bot as unknown as {
+		accept: (o: Offer, why: string) => Promise<string | undefined>;
+		rejectReason: (o: Offer) => Promise<string | undefined>;
+	};
+	expect(await bot.rejectReason(offer)).toBeUndefined();
+	await bot.accept(offer, "test");
+	expect(w.world.charge("toll_job")).toBe(9000);
+	expect(await bot.rejectReason(offer)).toContain("charge");
+	expect(w.world.charge("federation_payment")).toBeGreaterThan(8000);
+});
+
+test("a long dry tour: rests where jobs were found, then tours again", async () => {
+	const w = fakeWorld();
+	const bot = w.bot as unknown as {
+		dryBoards: number;
+		toured: number;
+		restUntil?: number;
+	};
+	bot.dryBoards = 6;
+	bot.toured = 6;
+	w.world.recordJob("base_b");
+	await w.bot.tryStep();
+	expect(w.visits).toEqual(["b"]);
+	for (let i = 0; i < 3; i++) await w.bot.tryStep();
+	expect(w.visits).toEqual(["b"]);
+	bot.restUntil = Date.now() - 1;
+	await w.bot.tryStep();
+	expect(bot.toured).toBeLessThan(6);
+	expect(bot.restUntil).toBeUndefined();
 });
 
 describe("navigation", () => {

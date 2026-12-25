@@ -54,6 +54,21 @@ test("a station that refused docking stays off limits over a restart, for a whil
 	expect(boot(db).canDock("hub")).toBe(true);
 });
 
+test("mission charges and what goods cost survive a restart", async () => {
+	const db = new Map<string, object>();
+	const a = boot(db);
+	a.recordCharge("toll_job", 500);
+	a.recordCost("gadget", 1000);
+	await a.flush();
+	const b = boot(db);
+	expect(b.world.charge("toll_job")).toBe(500);
+	expect(b.costFloor("gadget")).toBe(1000 * config.costFloorShare);
+	db.set("costs", {
+		gadget: { each: 1000, at: Date.now() - config.costFloorMs - 1 },
+	});
+	expect(boot(db).costFloor("gadget")).toBe(0);
+});
+
 test("a bad stored level is ignored", () => {
 	const db = new Map<string, object>([["reach.x", { level: "4" }]]);
 	expect(new Reach("work", 5, boot(db).kept("reach.x")).level).toBe(0);

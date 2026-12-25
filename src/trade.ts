@@ -41,9 +41,12 @@ export async function sellCargo(
 
 		// 1. Sell into every bid, whatever it pays, unless valuable goods
 		// would go for scraps (bought goods left from a dropped delivery).
+		const floor = memory.costFloor(item.item_id);
+		const bid = listing?.best_buy ?? 0;
 		const scraps =
-			baseValue >= config.bidFloorValue &&
-			(listing?.best_buy ?? 0) < baseValue * config.bidFloorShare;
+			bid < floor ||
+			(baseValue >= config.bidFloorValue &&
+				bid < baseValue * config.bidFloorShare);
 		const bidQty = scraps ? 0 : (listing?.buy_quantity ?? 0);
 		const instantQty = Math.min(remaining, bidQty);
 		if (instantQty > 0) {
@@ -66,7 +69,11 @@ export async function sellCargo(
 		// 2. One sell order per item: list only if we have none resting.
 		if (!mine) {
 			const ask = listing?.best_sell ?? 0;
-			const price = Math.max(ask > 0 ? ask - config.undercutBy : baseValue, 1);
+			const price = Math.max(
+				ask > 0 ? ask - config.undercutBy : baseValue,
+				Math.ceil(floor),
+				1,
+			);
 			await market.create_sell_order({
 				item_id: item.item_id,
 				quantity: remaining,

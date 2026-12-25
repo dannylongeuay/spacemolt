@@ -165,6 +165,9 @@ export class MissionBot {
 	private shipyardTripAt = 0;
 	/** When it last set out for a board beyond its range (see `boardTrip`). */
 	private boardTripAt = 0;
+	/** Boards flown to on a dry tour since it last rested, and until when it rests. */
+	private toured = 0;
+	private restUntil?: number;
 	/** Taking no smuggling or courier jobs: a shipyard trip is due (since `holdSince`). */
 	private holdCargoJobs = false;
 	private holdSince?: number;
@@ -496,7 +499,7 @@ export class MissionBot {
 		let sure = true;
 		const dist = this.memory.distances(at.systemId);
 		let units = 0;
-		let cost = 0;
+		let cost = this.memory.world.charge(offer.template_id);
 		for (const o of offer.objectives ?? []) {
 			const { systemId } = this.destOf(o);
 			if (!systemId) return undefined;
@@ -559,12 +562,16 @@ export class MissionBot {
 
 	/**
 	 * With nothing to do in range: fly to a board farther off that another
-	 * player found good jobs on lately, and work from there. Returns whether
-	 * it set out.
+	 * player found good jobs on lately, and work from there. While resting,
+	 * boards in range count too. Returns whether it set out.
 	 */
-	private async boardTrip(missions: Missions): Promise<boolean> {
+	private async boardTrip(
+		missions: Missions,
+		resting = false,
+	): Promise<boolean> {
 		const now = Date.now();
-		if (now - this.boardTripAt < config.boardTripMs) return false;
+		const rested = now - this.boardTripAt >= config.boardTripMs;
+		if (!rested && !resting) return false;
 		// Lent or contraband goods aboard: those jobs come first.
 		if (
 			missions.active.some(
@@ -582,24 +589,74 @@ export class MissionBot {
 			if (world.boardClaimed(poi.baseId, this.player, config.boardClaimMs))
 				continue;
 			const n = await this.jumps(poi.systemId);
-			// Boards in range are `staleBoard`'s.
-			if (n === null || n <= this.range || n > config.boardTripJumps) continue;
+			if (n === null || n > config.boardTripJumps) continue;
+			// Boards in range are `staleBoard`'s, unless it is resting.
+			const near = n <= this.range;
+			if (near ? !resting : !rested) continue;
 			if (!(await this.empireOf(poi.systemId))) continue;
 			const net =
 				this.boardWorth(seen.offers, poi, freeSlots(missions)) -
 				n * config.tradeJumpCost;
-			if (net < config.boardTripMinProfit) continue;
+			if (net < (near ? config.restMinProfit : config.boardTripMinProfit))
+				continue;
 			if (!best || net / (1 + n) > best.net / (1 + best.n))
 				best = { poi, n, net };
 		}
 		if (!best) return false;
-		this.boardTripAt = now;
 		const { poi, n, net } = best;
+		if (n > this.range) this.boardTripAt = now;
 		if (poi.baseId) world.claimBoard(poi.baseId, this.player);
 		log.info(
-			`nothing doable in range; going to the board at ${poi.name}, ${n} jumps away (jobs there worth ~${Math.round(net)}cr)`,
+			`nothing doable here; going to the board at ${poi.name}, ${n} jumps away (jobs there worth ~${Math.round(net)}cr)`,
 		);
 		await this.goToBoard(poi);
+		return true;
+	}
+
+	/**
+	 * After a dry tour that went on for `dryTourBoards` more boards: stay put
+	 * for `restMs`, where players found most jobs, rather than burn fuel on
+	 * more. Jobs known elsewhere and trade runs are still taken, and any job
+	 * ends it (see `noteBoard`). Returns whether it is resting.
+	 */
+	private async rest(missions: Missions): Promise<boolean> {
+		const now = Date.now();
+		if (this.restUntil === undefined) {
+			if (this.toured < config.dryTourBoards) return false;
+			this.restUntil = now + config.restMs;
+			const here = this.dockedBase;
+			const world = this.memory.world;
+			const dist = this.memory.distances(
+				this.here ?? this.home,
+				config.restTripJumps,
+			);
+			let best: PoiInfo | undefined;
+			let jobs = here ? world.jobsAt(here) : 0;
+			for (const poi of this.memory.pois()) {
+				if (!poi.baseId || !dist.has(poi.systemId)) continue;
+				if (!this.memory.canDock(poi.baseId)) continue;
+				if (this.memory.empire(poi.systemId) === "") continue;
+				if (world.jobsAt(poi.baseId) <= jobs) continue;
+				best = poi;
+				jobs = world.jobsAt(poi.baseId);
+			}
+			log.info(
+				`${this.toured} more boards with nothing doable: resting up to ${config.restMs / 60_000} min${best ? ` at ${best.name}` : " here"}`,
+			);
+			if (best) {
+				await this.goToBoard(best);
+				return true;
+			}
+		}
+		if (now >= this.restUntil) {
+			this.restUntil = undefined;
+			this.toured = 0;
+			return false;
+		}
+		if (await this.boardTrip(missions, true)) return true;
+		this.reach.idle();
+		if (await this.fallback?.(true)) return true;
+		await idle(config.idleWaitMs, this.signal);
 		return true;
 	}
 
@@ -967,8 +1024,21 @@ export class MissionBot {
 		offer: Offer | string,
 		why: string,
 	): Promise<string | undefined> {
+		const before = this.account.credits ?? 0;
 		const r = await this.desk.accept(offer, why);
-		if ("missionId" in r) return r.missionId;
+		if ("missionId" in r) {
+			// Some jobs cost credits to accept, which the board doesn't say.
+			const template = typeof offer === "string" ? offer : offer.template_id;
+			if (template) {
+				await this.account.refresh().catch(() => {});
+				const paid = before - (this.account.credits ?? before);
+				if (paid > 0) {
+					log.warn(`accepting "${template}" cost ${paid}cr`);
+					this.memory.recordCharge(template, paid);
+				}
+			}
+			return r.missionId;
+		}
 		const need = /require[sd]? (\w+) level (\d+)/i.exec(r.error);
 		if (typeof offer !== "string" && need?.[1] && need[2]) {
 			const kind = this.kindOf(offer);
@@ -1311,6 +1381,10 @@ export class MissionBot {
 			(m) => !isMining(m.type) && !this.isMarketJob(m) && !this.isHunt(m),
 		).length;
 		this.dryBoards = taken || working ? 0 : this.dryBoards + 1;
+		if (taken || working) {
+			this.toured = 0;
+			this.restUntil = undefined;
+		}
 		if (taken || working) this.reach.busy();
 		else this.reach.idle();
 		if (this.dryBoards === config.dryTourBoards) {
@@ -1342,13 +1416,17 @@ export class MissionBot {
 	private async goodsCost(
 		offer: Offer,
 	): Promise<{ cost: number; detour: number } | string> {
-		if (offer.provided_items || !this.dockedBase) return { cost: 0, detour: 0 };
+		const charge = this.memory.world.charge(offer.template_id);
+		if (charge >= offer.rewards.credits)
+			return "goods and charge cost more than it pays";
+		if (offer.provided_items || !this.dockedBase)
+			return { cost: charge, detour: 0 };
 		const need = new Map<string, number>();
 		for (const o of offer.objectives ?? []) {
 			if (!o.item_id || !o.target_base_id) continue;
 			need.set(o.item_id, (need.get(o.item_id) ?? 0) + (o.quantity ?? 0));
 		}
-		let cost = 0;
+		let cost = charge;
 		let detour = 0;
 		for (const [item, qty] of need) {
 			const n = qty - this.spareInCargo(item);
@@ -1786,8 +1864,10 @@ export class MissionBot {
 		// nearest unknown system (range widened by roamJumps) for new boards.
 		const dry = this.dryBoards >= config.dryTourBoards;
 		if (dry && (await this.boardTrip(missions))) return true;
+		if (dry && (await this.rest(missions))) return true;
 		const unknown = dry ? await this.unchartedSystem() : undefined;
 		if (unknown) {
+			this.toured++;
 			log.info(`nothing doable here; exploring ${unknown} for more boards`);
 			await this.explore(unknown);
 			return true;
@@ -1808,6 +1888,7 @@ export class MissionBot {
 			return true;
 		const next = await this.staleBoard(missions.active);
 		if (next) {
+			if (dry) this.toured++;
 			log.info(`nothing doable here; checking the board at ${next.name}`);
 			await this.goToBoard(next);
 			return true;

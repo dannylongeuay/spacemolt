@@ -315,9 +315,12 @@ export class Trader {
 				});
 			this.stored.get(p.from.baseId as string)?.delete(p.itemId);
 		} else {
-			const q = (await readMarket(this.account, this.memory))?.find(
-				(x) => x.itemId === p.itemId,
-			);
+			const market = await readMarket(this.account, this.memory);
+			// Not known to be a bad deal: fail, so the player backs off. (While
+			// the connection was down, the market remembered from before gave
+			// the same plan again at once, thousands of times over.)
+			if (!market) throw new Error(`can't read the market at ${p.from.name}`);
+			const q = market.find((x) => x.itemId === p.itemId);
 			const qty = Math.min(
 				p.qty,
 				room,

@@ -37,6 +37,23 @@ test("reach survives a restart, up to the maximum", async () => {
 	expect(new Reach("work", 5, boot(db).kept("reach.y")).level).toBe(0);
 });
 
+test("a station that refused docking stays off limits over a restart, for a while", async () => {
+	const db = new Map<string, object>();
+	const a = boot(db);
+	a.markNoDock("hub");
+	a.markNoDock("den");
+	expect(a.canDock("hub")).toBe(false);
+	await a.flush();
+	const b = boot(db);
+	expect([b.canDock("hub"), b.canDock("den"), b.canDock("other")]).toEqual([
+		false,
+		false,
+		true,
+	]);
+	db.set("nodock", { hub: Date.now() - config.noDockMs - 1 });
+	expect(boot(db).canDock("hub")).toBe(true);
+});
+
 test("a bad stored level is ignored", () => {
 	const db = new Map<string, object>([["reach.x", { level: "4" }]]);
 	expect(new Reach("work", 5, boot(db).kept("reach.x")).level).toBe(0);

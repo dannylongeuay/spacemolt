@@ -163,6 +163,8 @@ export class MissionBot {
 	/** Where a finished hull waits, too far to fetch at once. */
 	private hullAt?: PoiInfo;
 	private shipyardTripAt = 0;
+	/** When it last set out for a board beyond its range (see `boardTrip`). */
+	private boardTripAt = 0;
 	/** Taking no smuggling or courier jobs: a shipyard trip is due (since `holdSince`). */
 	private holdCargoJobs = false;
 	private holdSince?: number;
@@ -480,38 +482,136 @@ export class MissionBot {
 
 	/**
 	 * Could an offer on another station's board, as some player read it, be a
-	 * job for this one? Rough, from what is known without going there; when
-	 * in doubt, yes.
+	 * job for this one, and what would its goods cost and weigh? Rough, from
+	 * what is known without going there; when in doubt it could, with `sure`
+	 * false. Undefined if not.
 	 */
-	private mightSuit(offer: Offer, at: PoiInfo): boolean {
+	private estimate(
+		offer: Offer,
+		at: PoiInfo,
+	): { cost: number; units: number; sure: boolean } | undefined {
 		const why = this.kindReason(offer);
-		if (why !== undefined) return why === null;
+		if (why !== undefined)
+			return why === null ? { cost: 0, units: 0, sure: false } : undefined;
+		let sure = true;
 		const dist = this.memory.distances(at.systemId);
 		let units = 0;
 		let cost = 0;
 		for (const o of offer.objectives ?? []) {
 			const { systemId } = this.destOf(o);
-			if (!systemId) return false;
+			if (!systemId) return undefined;
 			// No charted route: only the server knows.
-			if ((dist.get(systemId) ?? 0) > this.range) return false;
+			const jumps = dist.get(systemId);
+			if (jumps === undefined) sure = false;
+			else if (jumps > this.range) return undefined;
 			if (this.reach.level < 3 && this.memory.empire(systemId) === "")
-				return false;
+				return undefined;
 			if (!o.item_id || offer.provided_items) continue;
 			const n = (o.quantity ?? 0) - this.pilot.inCargo(o.item_id);
 			if (n <= 0) continue;
 			units += n * this.pilot.sizeOf(o.item_id);
 			const market =
 				at.baseId && this.memory.market(at.baseId, config.sourceMarketMaxAgeMs);
-			if (!market) continue;
-			const ask =
-				market.get(o.item_id)?.ask || this.sourceFor(o.item_id, n)?.ask;
-			if (!ask) return false;
+			if (!market) {
+				sure = false;
+				continue;
+			}
+			const here = market.get(o.item_id);
+			const src = this.sourceFor(o.item_id, n, at.baseId, at.systemId);
+			const enough = !!here?.ask && here.askQty >= n;
+			const ask = (enough ? here.ask : src?.ask) ?? here?.ask;
+			if (!ask) return undefined;
+			// Too few for sale at that price: the rest costs more.
+			if (!enough && !src) sure = false;
 			cost += ask * n;
 		}
-		return (
-			cost < offer.rewards.credits &&
+		return cost < offer.rewards.credits &&
 			units <= (this.account.ship?.cargo_capacity ?? 0)
+			? { cost, units, sure }
+			: undefined;
+	}
+
+	/**
+	 * What the jobs it could take from a board should earn after goods: the
+	 * best ones that fit its free slots, hold and credits together. Counts
+	 * only jobs whose cost is known.
+	 */
+	private boardWorth(offers: Offer[], at: PoiInfo, slots: number): number {
+		let credits = (this.account.credits ?? 0) - config.creditReserve;
+		let room = this.pilot.freeCargo();
+		let worth = 0;
+		const jobs = offers
+			.flatMap((o) => {
+				const e = this.estimate(o, at);
+				return e?.sure ? [{ ...e, profit: o.rewards.credits - e.cost }] : [];
+			})
+			.sort((a, b) => b.profit - a.profit);
+		for (const j of jobs) {
+			if (slots <= 0) break;
+			if (j.cost > credits || j.units > room) continue;
+			slots--;
+			credits -= j.cost;
+			room -= j.units;
+			worth += j.profit;
+		}
+		return worth;
+	}
+
+	/**
+	 * With nothing to do in range: fly to a board farther off that another
+	 * player found good jobs on lately, and work from there. Returns whether
+	 * it set out.
+	 */
+	private async boardTrip(missions: Missions): Promise<boolean> {
+		const now = Date.now();
+		if (now - this.boardTripAt < config.boardTripMs) return false;
+		// Lent or contraband goods aboard: those jobs come first.
+		if (
+			missions.active.some(
+				(m) => this.isSmuggling(m) || this.couriers.has(m.mission_id),
+			)
+		)
+			return false;
+		const world = this.memory.world;
+		let best: { poi: PoiInfo; n: number; net: number } | undefined;
+		for (const poi of this.memory.pois()) {
+			if (!poi.baseId || poi.baseId === this.dockedBase) continue;
+			if (!this.memory.canDock(poi.baseId)) continue;
+			const seen = world.board(poi.baseId, config.sharedBoardMs);
+			if (!seen || seen.at <= (this.boardReadAt.get(poi.baseId) ?? 0)) continue;
+			if (world.boardClaimed(poi.baseId, this.player, config.boardClaimMs))
+				continue;
+			const n = await this.jumps(poi.systemId);
+			// Boards in range are `staleBoard`'s.
+			if (n === null || n <= this.range || n > config.boardTripJumps) continue;
+			if (!(await this.empireOf(poi.systemId))) continue;
+			const net =
+				this.boardWorth(seen.offers, poi, freeSlots(missions)) -
+				n * config.tradeJumpCost;
+			if (net < config.boardTripMinProfit) continue;
+			if (!best || net / (1 + n) > best.net / (1 + best.n))
+				best = { poi, n, net };
+		}
+		if (!best) return false;
+		this.boardTripAt = now;
+		const { poi, n, net } = best;
+		if (poi.baseId) world.claimBoard(poi.baseId, this.player);
+		log.info(
+			`nothing doable in range; going to the board at ${poi.name}, ${n} jumps away (jobs there worth ~${Math.round(net)}cr)`,
 		);
+		await this.goToBoard(poi);
+		return true;
+	}
+
+	/** Fly to a station for its board; one out of the ship's reach counts as read. */
+	private async goToBoard(poi: PoiInfo): Promise<void> {
+		try {
+			await this.goTo({ systemId: poi.systemId, baseId: poi.baseId });
+		} catch (err) {
+			if (!(err instanceof UnreachableError) || !poi.baseId) throw err;
+			log.info(err.message);
+			this.boardReadAt.set(poi.baseId, Date.now());
+		}
 	}
 
 	/** Why an offer is not taken, or undefined to take it. */
@@ -1286,8 +1386,9 @@ export class MissionBot {
 		itemId: string,
 		qty: number,
 		except?: string,
+		from = this.here ?? this.home,
 	): { poi: PoiInfo; ask: number; n: number } | undefined {
-		const dist = this.memory.distances(this.here ?? this.home, this.range);
+		const dist = this.memory.distances(from, this.range);
 		let best:
 			| { poi: PoiInfo; ask: number; n: number; score: number }
 			| undefined;
@@ -1565,7 +1666,7 @@ export class MissionBot {
 				Math.min(refresh, config.sharedBoardMs),
 			);
 			if (seen) {
-				if (!seen.offers.some((o) => this.mightSuit(o, poi))) {
+				if (!seen.offers.some((o) => this.estimate(o, poi))) {
 					this.boardReadAt.set(poi.baseId, seen.at);
 					this.noteBoard(0, active);
 					passed++;
@@ -1684,6 +1785,7 @@ export class MissionBot {
 		// After a full tour of empty boards, new ground comes first: chart the
 		// nearest unknown system (range widened by roamJumps) for new boards.
 		const dry = this.dryBoards >= config.dryTourBoards;
+		if (dry && (await this.boardTrip(missions))) return true;
 		const unknown = dry ? await this.unchartedSystem() : undefined;
 		if (unknown) {
 			log.info(`nothing doable here; exploring ${unknown} for more boards`);
@@ -1707,14 +1809,7 @@ export class MissionBot {
 		const next = await this.staleBoard(missions.active);
 		if (next) {
 			log.info(`nothing doable here; checking the board at ${next.name}`);
-			try {
-				await this.goTo({ systemId: next.systemId, baseId: next.baseId });
-			} catch (err) {
-				if (!(err instanceof UnreachableError) || !next.baseId) throw err;
-				// Out of the ship's reach: count it as read, so another is next.
-				log.info(err.message);
-				this.boardReadAt.set(next.baseId, Date.now());
-			}
+			await this.goToBoard(next);
 			return true;
 		}
 		// No other board known: chart the nearest policed system in range.
@@ -1725,6 +1820,7 @@ export class MissionBot {
 			return true;
 		}
 		this.reach.idle();
+		if (!dry && (await this.boardTrip(missions))) return true;
 		if (await this.takeFallback()) return true;
 		log.info("no doable missions in range; waiting");
 		await idle(config.idleWaitMs, this.signal);

@@ -338,8 +338,8 @@ export async function goToPoi(
 
 /**
  * Dock at a station (the ship must be at its POI). A station that refuses
- * (a faction outpost, say: "Access denied") is remembered and never picked
- * again this run, so the next step chooses another instead of retrying it.
+ * (a faction outpost, say: "Access denied") is remembered and not picked
+ * again for `noDockMs`, so the next step chooses another instead.
  */
 export async function dockAt(
 	account: Account,

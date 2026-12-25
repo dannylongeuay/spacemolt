@@ -601,6 +601,19 @@ describe("trader", () => {
 		}
 	});
 
+	test("a market it can't read: fails, so the player backs off", async () => {
+		const w = fakeWorld();
+		w.memory.recordMarket("base_a", [quote("gadget", 10, 0)]);
+		w.memory.recordMarket("base_b", [quote("gadget", 0, 30)]);
+		const trader = new Trader(w.pilot, { range: () => 2, budget: () => 400 });
+		expect(await trader.ready()).toBe(true);
+		w.handlers.view_market = () => {
+			throw new Error("cannot send: account is reconnecting");
+		};
+		await expect(trader.step()).rejects.toThrow("can't read the market");
+		expect(w.calls).not.toContain("spacemolt.buy");
+	});
+
 	test("no budget: hauls stored goods only", async () => {
 		const w = fakeWorld();
 		w.memory.recordMarket("base_a", [quote("gadget", 10, 0)]);
@@ -855,6 +868,80 @@ test("idle with a ship order lacking parts: goes to the yard, not on tour", asyn
 	await w.bot.tryStep();
 	expect(w.visits).toEqual(["b"]);
 	expect(returned).toBe(1);
+});
+
+describe("a good board beyond its range", () => {
+	/** Systems c1..c9 past b, a station at c9 selling what its job needs. */
+	const far = (credits = 100_000, ask = 100) => {
+		const w = fakeWorld();
+		const ids = ["a", "b", ...Array.from({ length: 9 }, (_, i) => `c${i + 1}`)];
+		for (const [i, id] of ids.entries())
+			w.world.recordSystem(
+				{
+					id,
+					connections: [ids[i - 1], ids[i + 1]].filter((x) => x !== undefined),
+					pois: [],
+					chartedAt: 1,
+					empire: "solarian",
+				},
+				id === "c9"
+					? [
+							{
+								id: "st_c9",
+								systemId: id,
+								type: "station",
+								name: "Station C9",
+								baseId: "base_c9",
+							},
+						]
+					: [],
+			);
+		for (const id of ids) w.world.recordEmpire(id, "solarian");
+		(w.pilot.account as { credits: number }).credits = credits;
+		w.memory.recordMarket("base_c9", [
+			{ itemId: "core", ask, askQty: 50, bid: 0, bidQty: 0 },
+		]);
+		w.world.recordBoard("base_c9", [
+			{
+				mission_id: "supply~1",
+				title: "Shipyard Supply",
+				type: "delivery",
+				rewards: { credits: 12_000 },
+				expires_in_ticks: 0,
+				objectives: [
+					{
+						type: "deliver_item",
+						item_id: "core",
+						quantity: 40,
+						system_id: "c9",
+						target_base_id: "base_c9",
+					},
+				],
+			} as unknown as Offer,
+		]);
+		(w.bot as unknown as { dryBoards: number }).dryBoards = 6;
+		return w;
+	};
+
+	test("idle after a dry tour: flies there", async () => {
+		const w = far();
+		await w.bot.tryStep();
+		expect(w.visits).toEqual(["c9"]);
+	});
+
+	test("not for jobs it can't pay for, or that don't pay", async () => {
+		for (const w of [far(3_000), far(100_000, 240)]) {
+			await w.bot.tryStep();
+			expect(w.visits).not.toContain("c9");
+		}
+	});
+
+	test("not for a one-off job another player took", async () => {
+		const w = far();
+		w.world.takeOffer("base_c9", "supply~1");
+		await w.bot.tryStep();
+		expect(w.visits).not.toContain("c9");
+	});
 });
 
 describe("navigation", () => {

@@ -227,7 +227,8 @@ there is one. A route longer than a full tank lasts is flown in legs,
 refuelling at charted stations on the way (or a short detour off it); when
 none is in reach, a mission runner abandons the mission (a smuggling job is
 left out instead) and leaves boards and systems there alone. The hunter also heads back to dock below
-`huntRefuelBelow` (half a tank).
+`huntRefuelBelow` (half a tank). A station that refuses a player docking is
+left out for `noDockMs` (7 days), also after a restart.
 
 A POI that isn't where it was charted (mobile stations move between systems)
 is left out for `poiGoneMs` or until a chart shows it again; with no station
@@ -238,6 +239,11 @@ Players share the boards they read: one that another player read within
 when it has nothing for this player. A board with a likely job comes first, one another
 player is already flying to comes later. After `tradeDryBoards` (2) empty
 boards it takes a trade run if one is worth it.
+After a dry tour (below), or with no board left to read, it also looks beyond
+its range: it flies up to `boardTripJumps` (30) to a board another player read
+within `sharedBoardMs`, at most every `boardTripMs` (30 min), when the jobs it
+could take there should clear `boardTripMinProfit` after their goods and
+`tradeJumpCost` per jump. It then works from there.
 
 After `dryTourBoards` (6) boards in a row with nothing doable (mining
 contracts and market practice left from bootstrapping don't count as work),

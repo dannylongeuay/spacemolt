@@ -1,3 +1,4 @@
+import { config } from "./config.ts";
 import type { Offer } from "./desk.ts";
 import { errMsg, log } from "./log.ts";
 import type {
@@ -276,6 +277,12 @@ export class World {
 		this.boards.set(baseId, { at: Date.now(), offers });
 	}
 
+	/** A player took a one-off offer: it is off the board for the others. */
+	takeOffer(baseId: string, missionId: string): void {
+		const b = this.boards.get(baseId);
+		if (b) b.offers = b.offers.filter((o) => o.mission_id !== missionId);
+	}
+
 	/** A station's board as last read by any player, if within `maxAgeMs`. */
 	board(
 		baseId: string,
@@ -376,8 +383,6 @@ export interface Kept<T extends object> {
 export class Memory {
 	/** When this player last read each mission board, by key (e.g. "contracts:<base_id>"). */
 	private readonly boardReads = new Map<string, number>();
-	/** Stations that refused this player docking (e.g. faction outposts). */
-	private readonly noDock = new Set<string>();
 	/** State kept across restarts, by key (see `kept`). */
 	private readonly state = new Map<string, object>();
 	private readonly queue = new WriteQueue<PlayerPersistence>();
@@ -536,12 +541,25 @@ export class Memory {
 		);
 	}
 
-	/** Never pick this station again this run: it refused docking. */
+	/**
+	 * Stations that refused this player docking (e.g. faction outposts), and
+	 * when. Kept over a restart: finding out again can strand the ship.
+	 */
+	private get refusals(): Kept<Record<string, number>> {
+		return this.kept("nodock");
+	}
+
+	/** Don't pick this station for `noDockMs`: it refused docking. */
 	markNoDock(baseId: string): void {
-		this.noDock.add(baseId);
+		const now = Date.now();
+		const recent = Object.entries(this.refusals.get() ?? {}).filter(
+			(e): e is [string, number] => now - (e[1] ?? 0) < config.noDockMs,
+		);
+		this.refusals.set({ ...Object.fromEntries(recent), [baseId]: now });
 	}
 
 	canDock(baseId: string): boolean {
-		return !this.noDock.has(baseId);
+		const at = this.refusals.get()?.[baseId];
+		return at === undefined || Date.now() - at >= config.noDockMs;
 	}
 }

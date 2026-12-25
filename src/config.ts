@@ -111,6 +111,8 @@ export const config = {
 	 * in range when it hasn't been read for this long.
 	 */
 	contractTourMs: 30 * 60 * 1000,
+	/** Try a station that refused a player docking again after this long. */
+	noDockMs: 7 * 24 * 60 * 60 * 1000,
 	/** Leave a POI that wasn't where it was charted (it moves) out this long. */
 	poiGoneMs: 60 * 60 * 1000,
 	/**
@@ -131,6 +133,17 @@ export const config = {
 	sharedBoardMs: 20 * 60 * 1000,
 	boardDetourJumps: 3,
 	boardClaimMs: 5 * 60 * 1000,
+	/**
+	 * A mission runner with nothing to do in its range flies up to
+	 * `boardTripJumps` to a board another player read within `sharedBoardMs`,
+	 * at most every `boardTripMs`, if the jobs it could take there should clear
+	 * `boardTripMinProfit` after goods and `tradeJumpCost` per jump. (On
+	 * 2026-12-24 Skip sat idle with 600,000cr while Dean found boards with 21
+	 * doable jobs, some paying over 100,000cr, 24 jumps away.)
+	 */
+	boardTripJumps: 30,
+	boardTripMs: 30 * 60 * 1000,
+	boardTripMinProfit: 5000,
 	/** Mission runner: look for a trade run after this many empty boards. */
 	tradeDryBoards: 2,
 	/**

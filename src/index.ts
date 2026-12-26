@@ -216,6 +216,7 @@ async function openSeat(
 					survey,
 					Date.now,
 					memory.kept("mode.hunter"),
+					() => account.ship?.class_id,
 				)
 			: undefined;
 	const trading = () =>

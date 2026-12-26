@@ -1,7 +1,14 @@
 import { expect, test } from "bun:test";
 import type { Account } from "@spacemolt/lib";
 import { Memory, World } from "./memory.ts";
-import { goToPoi, goToSystem, UnreachableError } from "./nav.ts";
+import {
+	addLinks,
+	fuelAfter,
+	type Links,
+	goToPoi,
+	goToSystem,
+	UnreachableError,
+} from "./nav.ts";
 
 /** Systems s0..s9 in a line, 10 fuel a jump, tank 40, stations as given. */
 function line(stations: number[], fuel = 40, towTo?: number) {
@@ -108,6 +115,47 @@ test("gives up at once with a full tank and no station in reach", async () => {
 		UnreachableError,
 	);
 	expect(w.calls).toEqual([]);
+});
+
+test("works out ahead of time whether it can get there", () => {
+	const tank = { fuel: 40, max: 40, perJump: 10 };
+	const after = (stations: number[], to: string, fuel = 40) =>
+		fuelAfter(line(stations).memory, "s0", to, { ...tank, fuel });
+	expect(after([0], "s3")).toBe(10);
+	expect(after([0], "s4")).toBe(0);
+	expect(after([0, 6], "s9")).toBeUndefined();
+	expect(after([0, 2, 4, 7], "s9")).toBe(20);
+	expect(after([0], "s3", 10)).toBe(10);
+	expect(after([], "s3", 10)).toBeUndefined();
+	// Off the chart: only the server knows.
+	expect(after([0], "elsewhere")).toBe(40);
+	// ...until it gives a route there: s1 to x1, x2, x3 and elsewhere.
+	const links: Links = new Map();
+	addLinks(
+		links,
+		["s0", "s1", "x1", "x2", "x3", "elsewhere"].map((system_id) => ({
+			system_id,
+		})),
+	);
+	const over = (stations: number[]) =>
+		fuelAfter(line(stations).memory, "s0", "elsewhere", tank, links);
+	expect(over([0])).toBeUndefined();
+	expect(over([0, 1])).toBe(0);
+});
+
+test("a station in lawless space is no sure fuel stop until it served one", async () => {
+	const w = line([0, 2, 3, 6]);
+	const tank = { fuel: 40, max: 40, perJump: 10 };
+	const ok = () => fuelAfter(w.memory, "s0", "s6", tank) !== undefined;
+	w.memory.recordEmpire("s3", "");
+	expect(ok()).toBe(true);
+	await goToSystem(w.account, w.memory, "s6");
+	// 3 is nearer the goal, but may turn it away.
+	expect(w.calls[0]).toBe("dock 2");
+	w.memory.recordEmpire("s2", "");
+	expect(ok()).toBe(false);
+	w.memory.recordFuelPrice("base3", 2);
+	expect(ok()).toBe(true);
 });
 
 test("short of fuel, fills up here first", async () => {

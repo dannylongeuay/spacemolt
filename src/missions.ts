@@ -15,10 +15,13 @@ import { Shipyard } from "./hull.ts";
 import { errMsg, log, logChanged } from "./log.ts";
 import type { Memory, PoiInfo } from "./memory.ts";
 import {
+	addLinks,
 	chartCurrentSystem,
 	dockAt,
+	fuelAfter,
 	goToPoi,
 	goToSystem,
+	type Links,
 	PoiGoneError,
 	systemEmpire,
 	UnreachableError,
@@ -50,6 +53,9 @@ const MARKET_OBJECTIVE = /^(buy|sell)_item$/;
 const VISIT_OBJECTIVE = /visit|dock_at_base/;
 /** Objective types an explorer flies: visits, docking and system surveys. */
 const EXPLORE_OBJECTIVE = /visit|dock_at_base|survey_system/;
+
+/** Why a mission is passed on that the tank doesn't last for. */
+const NO_FUEL = "out of fuel range";
 
 /** Where an objective sends the ship. */
 interface Destination {
@@ -165,6 +171,13 @@ export class MissionBot {
 	private shipyardTripAt = 0;
 	/** When it last set out for a board beyond its range (see `boardTrip`). */
 	private boardTripAt = 0;
+	/** The board it set out for on such a trip, and trips that found nothing. */
+	private boardTripTo?: string;
+	/** Connections off the chart, from routes the server gave. */
+	private readonly links: Links = new Map();
+	private readonly wastedTrips = new Map<string, number>();
+	/** Fuel a jump burns, as the server last said, and in which hull. */
+	private jumpFuel?: { ship?: string; perJump?: number; at: number };
 	/** Boards flown to on a dry tour since it last rested, and until when it rests. */
 	private toured = 0;
 	private restUntil?: number;
@@ -393,6 +406,7 @@ export class MissionBot {
 		try {
 			const plan = (await this.pilot.s.find_route({ id: systemId }))
 				.structuredContent;
+			if (plan?.found) addLinks(this.links, plan.route);
 			if (plan?.found)
 				n = plan.route.filter((h) => h.system_id !== here).length;
 		} catch {
@@ -400,6 +414,57 @@ export class MissionBot {
 		}
 		this.routeCache.set(key, n);
 		return n;
+	}
+
+	/** Fuel a jump burns in this hull (undefined if the server won't say). */
+	private async fuelPerJump(): Promise<number | undefined> {
+		const ship = this.account.ship?.class_id;
+		const last = this.jumpFuel;
+		if (last && last.ship === ship && Date.now() - last.at < config.jumpFuelMs)
+			return last.perJump;
+		const here = this.here;
+		const next = here && this.memory.system(here)?.connections[0];
+		if (!next) return undefined;
+		const plan = (
+			await this.pilot.s.find_route({ id: next }).catch(() => undefined)
+		)?.structuredContent;
+		const perJump = plan?.fuel_per_jump || undefined;
+		this.jumpFuel = { ship, perJump, at: Date.now() };
+		return perJump;
+	}
+
+	/**
+	 * Can the ship fly to these systems on its tank, refuelling on the way?
+	 * In the order given if `inOrder`, else the nearest first, as
+	 * `nextDestination` does. When the fuel a jump takes isn't known, yes.
+	 */
+	private canFly(
+		stops: string[],
+		{ inOrder = false, from = this.here, full = false } = {},
+	): boolean {
+		const perJump = this.jumpFuel?.perJump;
+		const max = this.account.ship?.max_fuel;
+		if (!perJump || !max || !from) return true;
+		let at = from;
+		let fuel = full ? max : (this.account.ship?.fuel ?? max);
+		const left = [...stops];
+		while (left.length) {
+			const dist = this.memory.distances(at);
+			const away = (id: string) => dist.get(id) ?? Number.POSITIVE_INFINITY;
+			if (!inOrder) left.sort((a, b) => away(a) - away(b));
+			const next = left.shift() as string;
+			const rest = fuelAfter(
+				this.memory,
+				at,
+				next,
+				{ fuel, max, perJump },
+				this.links,
+			);
+			if (rest === undefined) return false;
+			fuel = rest;
+			at = next;
+		}
+		return true;
 	}
 
 	/** Owning empire of a system ("" = unclaimed, lawless). */
@@ -498,8 +563,16 @@ export class MissionBot {
 			return why === null ? { cost: 0, units: 0, sure: false } : undefined;
 		let sure = true;
 		const dist = this.memory.distances(at.systemId);
-		let units = 0;
+		let farthest = 0;
+		// Provided goods take cargo space too.
+		let units = Object.entries(offer.provided_items ?? {}).reduce(
+			(n, [item, q]) => n + q * this.pilot.sizeOf(item),
+			0,
+		);
 		let cost = this.memory.world.charge(offer.template_id);
+		let detour = 0;
+		const stops: string[] = [];
+		const pickups: string[] = [];
 		for (const o of offer.objectives ?? []) {
 			const { systemId } = this.destOf(o);
 			if (!systemId) return undefined;
@@ -507,6 +580,8 @@ export class MissionBot {
 			const jumps = dist.get(systemId);
 			if (jumps === undefined) sure = false;
 			else if (jumps > this.range) return undefined;
+			else farthest = Math.max(farthest, jumps);
+			stops.push(systemId);
 			if (this.reach.level < 3 && this.memory.empire(systemId) === "")
 				return undefined;
 			if (!o.item_id || offer.provided_items) continue;
@@ -527,8 +602,28 @@ export class MissionBot {
 			// Too few for sale at that price: the rest costs more.
 			if (!enough && !src) sure = false;
 			cost += ask * n;
+			if (!enough && src) {
+				detour = Math.max(detour, src.n);
+				pickups.push(src.poi.systemId);
+			}
 		}
-		return cost < offer.rewards.credits &&
+		// As the board there will judge it (see `rejectReason`).
+		if (
+			offer.expires_in_ticks > 0 &&
+			offer.expires_in_ticks < (farthest + detour) * config.missionTicksPerJump
+		)
+			return undefined;
+		const flight = { from: at.systemId, full: true };
+		if (
+			!this.canFly(pickups, flight) ||
+			!this.canFly(stops, {
+				...flight,
+				from: pickups.at(-1) ?? at.systemId,
+				inOrder: !!offer.sequential_objectives,
+			})
+		)
+			return undefined;
+		return cost + detour * config.tradeJumpCost < offer.rewards.credits &&
 			units <= (this.account.ship?.cargo_capacity ?? 0)
 			? { cost, units, sure }
 			: undefined;
@@ -588,8 +683,14 @@ export class MissionBot {
 			if (!seen || seen.at <= (this.boardReadAt.get(poi.baseId) ?? 0)) continue;
 			if (world.boardClaimed(poi.baseId, this.player, config.boardClaimMs))
 				continue;
+			if (
+				now - (this.wastedTrips.get(poi.baseId) ?? 0) <
+				config.boardTripRetryMs
+			)
+				continue;
 			const n = await this.jumps(poi.systemId);
 			if (n === null || n > config.boardTripJumps) continue;
+			if (!this.canFly([poi.systemId])) continue;
 			// Boards in range are `staleBoard`'s, unless it is resting.
 			const near = n <= this.range;
 			if (near ? !resting : !rested) continue;
@@ -606,6 +707,7 @@ export class MissionBot {
 		const { poi, n, net } = best;
 		if (n > this.range) this.boardTripAt = now;
 		if (poi.baseId) world.claimBoard(poi.baseId, this.player);
+		this.boardTripTo = poi.baseId;
 		log.info(
 			`nothing doable here; going to the board at ${poi.name}, ${n} jumps away (jobs there worth ~${Math.round(net)}cr)`,
 		);
@@ -637,6 +739,7 @@ export class MissionBot {
 				if (!this.memory.canDock(poi.baseId)) continue;
 				if (this.memory.empire(poi.systemId) === "") continue;
 				if (world.jobsAt(poi.baseId) <= jobs) continue;
+				if (!this.canFly([poi.systemId])) continue;
 				best = poi;
 				jobs = world.jobsAt(poi.baseId);
 			}
@@ -718,6 +821,20 @@ export class MissionBot {
 			if (fine > (this.account.credits ?? 0))
 				return `customs fine ${fine}cr unaffordable`;
 		}
+		// Out by way of where its goods are sold, then to its stops.
+		if (
+			!this.canFly(goods.pickups) ||
+			!this.canFly(
+				objectives.flatMap((o) => this.destOf(o).systemId ?? []),
+				{
+					inOrder: !!offer.sequential_objectives,
+					...(goods.pickups.length
+						? { from: goods.pickups.at(-1), full: true }
+						: {}),
+				},
+			)
+		)
+			return NO_FUEL;
 		// 0 ticks means the offer never expires.
 		if (
 			offer.expires_in_ticks > 0 &&
@@ -1256,16 +1373,36 @@ export class MissionBot {
 								`bought ${got > 0 && got < need ? `${got} of ${need}` : need} ${o.item_id} for "${m.title}" (${est.total_cost}cr)`,
 							);
 							ok = true;
+							// Others judge jobs by what is left here.
+							await recordMarketPrices(this.account, this.memory).catch(
+								() => {},
+							);
 						}
 					} catch (err) {
 						log.info(`buying ${o.item_id}: ${errMsg(err)}`);
 					}
+				if (ok) continue;
+				const src = this.sourceFor(o.item_id, need, this.dockedBase);
+				// Bought out from under it: what is left costs more than the job
+				// pays, and flying between the stations won't change that. (The
+				// board still offers it to whoever finds them cheaper.)
+				if (
+					src &&
+					src.ask * need >= m.rewards.credits &&
+					!this.couriers.has(m.mission_id) &&
+					!this.isSmuggling(m)
+				) {
+					await this.desk.abandon(
+						m,
+						`${need} ${o.item_id} now cost ${src.ask * need}cr, more than it pays`,
+					);
+					break;
+				}
 				// Only give up where it was accepted: another station on the way
 				// may simply not sell these goods.
 				if (
-					!ok &&
-					this.desk.acceptedAt.get(m.mission_id) === this.dockedBase &&
-					!this.sourceFor(o.item_id, need, this.dockedBase)
+					!src &&
+					this.desk.acceptedAt.get(m.mission_id) === this.dockedBase
 				) {
 					this.skip.add(skipKey(m));
 					await this.desk.abandon(m, `can't source ${need} ${o.item_id} here`);
@@ -1367,6 +1504,10 @@ export class MissionBot {
 		}
 		this.clearReservations();
 		this.noteBoard(taken, missions.active);
+		if (this.boardTripTo === baseId) {
+			this.boardTripTo = undefined;
+			if (!taken) this.wastedTrips.set(baseId, Date.now());
+		}
 		return taken;
 	}
 
@@ -1415,12 +1556,12 @@ export class MissionBot {
 	 */
 	private async goodsCost(
 		offer: Offer,
-	): Promise<{ cost: number; detour: number } | string> {
+	): Promise<{ cost: number; detour: number; pickups: string[] } | string> {
 		const charge = this.memory.world.charge(offer.template_id);
 		if (charge >= offer.rewards.credits)
 			return "goods and charge cost more than it pays";
 		if (offer.provided_items || !this.dockedBase)
-			return { cost: charge, detour: 0 };
+			return { cost: charge, detour: 0, pickups: [] };
 		const need = new Map<string, number>();
 		for (const o of offer.objectives ?? []) {
 			if (!o.item_id || !o.target_base_id) continue;
@@ -1428,6 +1569,7 @@ export class MissionBot {
 		}
 		let cost = charge;
 		let detour = 0;
+		const pickups: string[] = [];
 		for (const [item, qty] of need) {
 			const n = qty - this.spareInCargo(item);
 			if (n <= 0) continue;
@@ -1444,6 +1586,7 @@ export class MissionBot {
 			if (!src) return "goods not sold in range";
 			cost += src.ask * n;
 			detour = Math.max(detour, src.n);
+			pickups.push(src.poi.systemId);
 		}
 		if (cost + detour * config.tradeJumpCost >= offer.rewards.credits)
 			return "goods cost more than it pays";
@@ -1452,7 +1595,7 @@ export class MissionBot {
 			config.creditReserve
 		)
 			return "can't afford its goods";
-		return { cost, detour };
+		return { cost, detour, pickups };
 	}
 
 	/**
@@ -1529,6 +1672,13 @@ export class MissionBot {
 			this.clearReservations();
 			const why = await this.rejectReason(asOffer);
 			if (!why || /^(pays |given up|goods |can't afford)/.test(why)) continue;
+			// Under way already: the flight itself tells.
+			if (
+				why === NO_FUEL &&
+				(this.progressOf(m) > 0 ||
+					open.some((o) => o.item_id && this.pilot.inCargo(o.item_id) > 0))
+			)
+				continue;
 			this.skip.add(skipKey(m));
 			await this.desk.abandon(m, why);
 			dropped = true;
@@ -1738,6 +1888,7 @@ export class MissionBot {
 			const n = await this.jumps(poi.systemId);
 			if (n === null || n > this.range) continue;
 			if (!(await this.empireOf(poi.systemId))) continue;
+			if (!this.canFly([poi.systemId])) continue;
 			let score = n;
 			const seen = world.board(
 				poi.baseId,
@@ -1783,6 +1934,7 @@ export class MissionBot {
 		this.routeCache.clear();
 		this.localFrom = undefined;
 		if (this.mode === "starter") return this.starterStep();
+		await this.fuelPerJump();
 		const loc = this.account.location;
 		if (loc?.system_id && !this.memory.system(loc.system_id))
 			await chartCurrentSystem(this.account, this.memory);

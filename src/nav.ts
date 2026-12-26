@@ -138,7 +138,8 @@ const arrivalFuel = (plan: { fuel_per_jump: number }): number =>
  * stations within reach (on the route, or a detour off it), the one that
  * leaves the fewest jumps to go. Never one that gets the ship no closer.
  * One reached with `arrivalFuel` to spare is preferred to any other
- * (`safeOnly`: is the only kind that counts).
+ * (`safeOnly`: is the only kind that counts), and of those a station sure to
+ * serve the ship (`servesFuel`; `sureOnly`: only those count).
  */
 export function fuelStop(
 	memory: Memory,
@@ -149,6 +150,7 @@ export function fuelStop(
 	},
 	systemId: string,
 	safeOnly = false,
+	sureOnly = false,
 ): PoiInfo | undefined {
 	const total = plan.route.length - 1;
 	const start = plan.route[0]?.system_id;
@@ -166,17 +168,126 @@ export function fuelStop(
 	type Stop = { poi: PoiInfo; left: number; n: number };
 	let best: Stop | undefined;
 	let bestSafe: Stop | undefined;
+	let bestSure: Stop | undefined;
 	const better = (left: number, n: number, than?: Stop) =>
 		!than || left < than.left || (left === than.left && n < than.n);
 	for (const [id, n] of away) {
 		const left = toGo.get(id);
 		if (n < 1 || n > reach || left === undefined || left >= total) continue;
-		const poi = memory.stationsIn(id)[0];
+		const stations = memory.stationsIn(id);
+		const sure = stations.find((p) => servesFuel(memory, p));
+		if (sure && n <= safe && better(left, n, bestSure))
+			bestSure = { poi: sure, left, n };
+		const poi = sure ?? stations[0];
 		if (!poi) continue;
 		if (better(left, n, best)) best = { poi, left, n };
 		if (n <= safe && better(left, n, bestSafe)) bestSafe = { poi, left, n };
 	}
-	return (safeOnly ? bestSafe : (bestSafe ?? best))?.poi;
+	if (sureOnly) return bestSure?.poi;
+	return (bestSure ?? (safeOnly ? bestSafe : (bestSafe ?? best)))?.poi;
+}
+
+/**
+ * Is a station sure to dock and refuel anyone? Those of the empires are;
+ * one in lawless space may turn the ship away (on 2026-12-25 Hive Antares
+ * did, with Cutt's tank empty: it took a tow), unless a player refuelled there.
+ */
+function servesFuel(memory: Memory, poi: PoiInfo): boolean {
+	return (
+		(memory.empire(poi.systemId) ?? memory.system(poi.systemId)?.empire) !==
+			"" ||
+		(!!poi.baseId && memory.fuelPrice(poi.baseId) !== undefined)
+	);
+}
+
+/**
+ * Fuel left after flying from one system to another as `goToSystem` would,
+ * refuelling on the way only at stations sure to serve it, or undefined when
+ * the ship can't make it. A system the chart and `links` don't lead to counts as
+ * reachable: only the server knows.
+ */
+export function fuelAfter(
+	memory: Memory,
+	from: string,
+	to: string,
+	tank: { fuel: number; max: number; perJump: number },
+	links?: Links,
+): number | undefined {
+	let at = from;
+	let fuel = tank.fuel;
+	for (let stops = 0; stops <= 2 * MAX_FUEL_STOPS; stops++) {
+		const route = knownRoute(memory, at, to, links);
+		if (!route) return tank.max;
+		const need = (route.length - 1) * tank.perJump;
+		if (need === 0) return fuel;
+		if (need + arrivalFuel({ fuel_per_jump: tank.perJump }) <= fuel)
+			return fuel - need;
+		if (
+			fuel < tank.max &&
+			memory.stationsIn(at).some((p) => servesFuel(memory, p))
+		) {
+			fuel = tank.max;
+			continue;
+		}
+		const stop = fuelStop(
+			memory,
+			{ route, fuel_per_jump: tank.perJump, fuel_available: fuel },
+			to,
+			true,
+			true,
+		);
+		if (!stop) return need <= fuel ? fuel - need : undefined;
+		at = stop.systemId;
+		fuel = tank.max;
+	}
+	return undefined;
+}
+
+/** Connections between systems that aren't on the chart, both ways. */
+export type Links = Map<string, Set<string>>;
+
+/** Note the connections a route from the server goes over. */
+export function addLinks(links: Links, route: { system_id: string }[]): void {
+	for (const [i, hop] of route.entries()) {
+		const next = route[i + 1]?.system_id;
+		if (!next) continue;
+		for (const [a, b] of [
+			[hop.system_id, next],
+			[next, hop.system_id],
+		] as const) {
+			const known = links.get(a);
+			if (known) known.add(b);
+			else links.set(a, new Set([b]));
+		}
+	}
+}
+
+/** Shortest route over the chart and `links`, both ends included. */
+function knownRoute(
+	memory: Memory,
+	from: string,
+	to: string,
+	links?: Links,
+): { system_id: string }[] | undefined {
+	const cameFrom = new Map<string, string | undefined>([[from, undefined]]);
+	const queue = [from];
+	for (let i = 0; i < queue.length && !cameFrom.has(to); i++) {
+		const id = queue[i] as string;
+		const next = [
+			...(memory.system(id)?.connections ?? []),
+			...(links?.get(id) ?? []),
+		];
+		for (const n of next)
+			if (!cameFrom.has(n)) {
+				cameFrom.set(n, id);
+				queue.push(n);
+			}
+	}
+	if (!cameFrom.has(to)) return undefined;
+	const route: { system_id: string }[] = [];
+	for (let at: string | undefined = to; at; at = cameFrom.get(at))
+		route.unshift({ system_id: at });
+	return route;
 }
 
 /**

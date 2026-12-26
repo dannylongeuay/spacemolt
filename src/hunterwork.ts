@@ -27,9 +27,13 @@ interface Missions {
 export class HunterWork {
 	/** Until when it takes missions; undefined while hunting. */
 	private missionsUntil?: number;
+	/** The hull it stopped hunting in. */
+	private missionsShip?: string;
 	/** The current hunting trial: since when, and credits earned. */
 	private since?: number;
 	private earned = 0;
+	/** The hull that trial is of. */
+	private trialShip?: string;
 
 	constructor(
 		private readonly hunter: Hunter,
@@ -39,10 +43,18 @@ export class HunterWork {
 		private readonly survey: () => Promise<void> = async () => {},
 		private readonly now: () => number = Date.now,
 		/** Carries the mode over a restart. */
-		private readonly kept?: Kept<{ missionsUntil: number | null }>,
+		private readonly kept?: Kept<{
+			missionsUntil: number | null;
+			ship?: string;
+		}>,
+		/** The hull it flies: a new one gets a hunting trial of its own. */
+		private readonly ship: () => string | undefined = () => undefined,
 	) {
-		const until = kept?.get()?.missionsUntil;
+		const old = kept?.get();
+		const until = old?.missionsUntil;
 		if (typeof until === "number" && until > this.now()) {
+			// Kept from before hulls were noted: any hull counts as a new one.
+			this.missionsShip = old?.ship ?? "an earlier hull";
 			this.missionsUntil = Math.min(until, this.now() + config.huntMissionsMs);
 			log.info(
 				`still running missions for ${((this.missionsUntil - this.now()) / 3_600_000).toFixed(1)}h, as before the restart`,
@@ -53,7 +65,17 @@ export class HunterWork {
 
 	private setUntil(until: number | undefined): void {
 		this.missionsUntil = until;
-		this.kept?.set({ missionsUntil: until ?? null });
+		this.missionsShip = until === undefined ? undefined : this.ship();
+		this.kept?.set({
+			missionsUntil: until ?? null,
+			ship: this.missionsShip,
+		});
+	}
+
+	/** Flying another hull than `was`, as far as both are known. */
+	private newHull(was: string | undefined): boolean {
+		const now = this.ship();
+		return !!was && !!now && was !== now;
 	}
 
 	get onMissions(): boolean {
@@ -71,14 +93,25 @@ export class HunterWork {
 	async step(): Promise<void> {
 		if (
 			this.missionsUntil !== undefined &&
-			this.now() >= this.missionsUntil &&
+			(this.now() >= this.missionsUntil || this.newHull(this.missionsShip)) &&
 			!this.missions.flying
 		) {
+			log.info(
+				this.now() >= this.missionsUntil
+					? "missions done for now; hunting again"
+					: `hunting hasn't been tried in the ${this.ship()} yet; hunting again`,
+			);
 			this.setUntil(undefined);
 			this.since = undefined;
-			log.info("missions done for now; hunting again");
 		}
 		if (this.missionsUntil === undefined) {
+			// What the old hull earned says nothing about the new one.
+			if (this.since !== undefined && this.newHull(this.trialShip)) {
+				log.info(`now in the ${this.ship()}: starting the hunting trial over`);
+				this.since = undefined;
+				this.earned = 0;
+			}
+			if (this.since === undefined) this.trialShip = this.ship();
 			this.since ??= this.now();
 			const ms = this.now() - this.since;
 			if (ms < config.huntTrialMs) {

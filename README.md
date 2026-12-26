@@ -176,7 +176,9 @@ When `huntTrialMs` (1h) of hunting earned under `huntMinIncome` (1,000cr/h),
 it drops the hunts and bounties that got nowhere and runs missions within
 `missionJumps` for `huntMissionsMs` (6h), then hunts again
 (`src/hunterwork.ts`). Those missions buy no cargo modules or hulls: its
-money goes into its combat fit when it is back at hunting. Attacked
+money goes into its combat fit when it is back at hunting. A new hull ends
+the missions and starts the hour over: what the old one earned says nothing
+about it. Attacked
 meanwhile, it still fights.
 
 ## Smuggler
@@ -212,7 +214,8 @@ trains by selling items through unofficial market channels.
 The mission runner only accepts a delivery whose goods (not provided, not
 aboard) are sold at the station it is docked at for less than the reward.
 Cargo room counts each item's size (modules take several units: an ore
-hopper takes 5). Jobs taken from one board are judged together: cargo room and the cost of
+hopper takes 5). A delivery whose goods are bought out from under it, so that
+what is left costs more than it pays, is dropped. Jobs taken from one board are judged together: cargo room and the cost of
 goods add up across them, and goods aboard count toward one job only, both
 when buying and when handing in. Goods with a catalog value of at least
 `bidFloorValue` are never sold into bids paying under `bidFloorShare` of it:
@@ -230,7 +233,11 @@ leave under `arrivalFuelJumps` (one jump's worth) also gets a fuel stop, where
 there is one. A route longer than a full tank lasts is flown in legs,
 refuelling at charted stations on the way (or a short detour off it); when
 none is in reach, a mission runner abandons the mission (a smuggling job is
-left out instead) and leaves boards and systems there alone. The hunter also heads back to dock below
+left out instead) and leaves boards and systems there alone. It works this
+out over the chart first (`fuelAfter`): missions with a stop or a pickup the
+tank doesn't last for aren't taken, and such boards aren't flown to. Fuel
+stops in lawless space, which may refuse a ship, count only if a player has
+refuelled there. The hunter also heads back to dock below
 `huntRefuelBelow` (half a tank). A station that refuses a player docking is
 left out for `noDockMs` (7 days), also after a restart.
 
@@ -247,7 +254,8 @@ After a dry tour (below), or with no board left to read, it also looks beyond
 its range: it flies up to `boardTripJumps` (30) to a board another player read
 within `sharedBoardMs`, at most every `boardTripMs` (30 min), when the jobs it
 could take there should clear `boardTripMinProfit` after their goods and
-`tradeJumpCost` per jump. It then works from there.
+`tradeJumpCost` per jump. It then works from there. Finding nothing after
+all, it won't make such a trip to that board again for `boardTripRetryMs` (3h).
 When a dry tour goes on for `dryTourBoards` more boards, it rests for `restMs`
 (40 min) at the station within `restTripJumps` where players found most jobs,
 instead of burning fuel: it re-reads that board, and leaves for a job another

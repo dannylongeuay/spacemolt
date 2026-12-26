@@ -144,6 +144,10 @@ export const config = {
 	boardTripJumps: 30,
 	boardTripMs: 30 * 60 * 1000,
 	boardTripMinProfit: 5000,
+	/** ...and not to a board it flew to for nothing within this time. */
+	boardTripRetryMs: 3 * 60 * 60 * 1000,
+	/** Mission runner: ask the server what a jump burns this often. */
+	jumpFuelMs: 10 * 60 * 1000,
 	/**
 	 * Mission runner on a dry tour (below): after flying to `dryTourBoards`
 	 * more boards for nothing it rests this long at the station in

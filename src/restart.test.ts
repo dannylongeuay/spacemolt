@@ -74,6 +74,31 @@ test("a bad stored level is ignored", () => {
 	expect(new Reach("work", 5, boot(db).kept("reach.x")).level).toBe(0);
 });
 
+test("missions kept from before hulls were noted, or in another one, end", async () => {
+	const until = Date.now() + config.huntMissionsMs / 2;
+	for (const [ship, label] of [
+		[undefined, "hunter"],
+		["skiff", "hunter"],
+		["halberd", "fallback missions"],
+	]) {
+		const db = new Map<string, object>([
+			["mode", { missionsUntil: until, ship }],
+		]);
+		const step = async () => {};
+		const work = new HunterWork(
+			{ step, defend: step, dropIdleHunts: step },
+			missions([]),
+			() => 0,
+			undefined,
+			Date.now,
+			boot(db).kept("mode"),
+			() => "halberd",
+		);
+		await work.step();
+		expect(work.label()).toBe(label as string);
+	}
+});
+
 for (const kind of ["hunter", "miner"] as const)
 	test(`a ${kind} on missions stays on them after a restart, until they end`, async () => {
 		const db = new Map<string, object>();

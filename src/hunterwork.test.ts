@@ -58,6 +58,39 @@ test("runs missions when hunting earns nothing, then hunts again", async () => {
 	expect(s.did).toEqual(["hunt", "drop", "mission", "wind down", "hunt"]);
 });
 
+test("a new hull gets a full hunting trial of its own", async () => {
+	const s = setup(-10);
+	const flown = { ship: "skiff" };
+	const work = new HunterWork(
+		{
+			step: async () => {
+				s.did.push("hunt");
+			},
+			defend: async () => {},
+			dropIdleHunts: async () => {},
+		},
+		s.missions,
+		() => 0,
+		undefined,
+		() => s.clock.now,
+		undefined,
+		() => flown.ship,
+	);
+	await work.step();
+	s.clock.now = config.huntTrialMs - 1;
+	flown.ship = "halberd";
+	await work.step();
+	s.clock.now += config.huntTrialMs - 1;
+	await work.step();
+	expect(s.did).toEqual(["hunt", "hunt", "hunt"]);
+	s.clock.now += 1;
+	await work.step();
+	expect(work.onMissions).toBe(true);
+	flown.ship = "glaive";
+	await work.step();
+	expect(work.onMissions).toBe(false);
+});
+
 test("fights when caught in a battle on a mission", async () => {
 	const s = setup(0);
 	await s.work.defend();

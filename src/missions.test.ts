@@ -1027,6 +1027,45 @@ describe("a good board beyond its range", () => {
 		}
 	});
 
+	test("not again soon after finding nothing there", async () => {
+		const w = far();
+		const bot = w.bot as unknown as {
+			dryBoards: number;
+			boardTripAt: number;
+		};
+		// The fake server's own board at c9 is empty.
+		for (let i = 0; i < 2; i++) await w.bot.tryStep();
+		expect(w.visits[0]).toBe("c9");
+		const offers = w.world.board("base_c9", 1e9)?.offers ?? [];
+		expect(offers).toEqual([]);
+		w.visits.length = 0;
+		const again = far();
+		Object.assign(again.bot, {
+			wastedTrips: (bot as unknown as { wastedTrips: unknown }).wastedTrips,
+		});
+		await again.bot.tryStep();
+		expect(again.visits).not.toContain("c9");
+	});
+
+	test("not for a load it was lent that the hold can't take", async () => {
+		const w = far();
+		const seen = w.world.board("base_c9", 1e9)?.offers ?? [];
+		w.world.recordBoard("base_c9", [
+			{ ...(seen[0] as Offer), provided_items: { core: 60 } },
+		]);
+		await w.bot.tryStep();
+		expect(w.visits).not.toContain("c9");
+	});
+
+	test("not beyond the reach of its tank", async () => {
+		const w = far();
+		w.handlers.find_route = () => ({
+			structuredContent: { found: true, route: [], fuel_per_jump: 20 },
+		});
+		await w.bot.tryStep();
+		expect(w.visits).not.toContain("c9");
+	});
+
 	test("not for a one-off job another player took", async () => {
 		const w = far();
 		w.world.takeOffer("base_c9", "supply~1");
@@ -1060,6 +1099,68 @@ test("a mission that costs more to accept than it pays is passed on by all", asy
 	expect(w.world.charge("toll_job")).toBe(9000);
 	expect(await bot.rejectReason(offer)).toContain("charge");
 	expect(w.world.charge("federation_payment")).toBeGreaterThan(8000);
+});
+
+test("a mission past the reach of its tank is passed on", async () => {
+	const w = fakeWorld();
+	const job = {
+		mission_id: "m1",
+		title: "Far",
+		type: "exploration",
+		rewards: { credits: 8000 },
+		expires_in_ticks: 0,
+		objectives: [{ type: "dock_at_base", system_id: "b" }],
+	} as unknown as Offer;
+	const why = async (fuel_per_jump: number) => {
+		w.handlers.find_route = () => ({
+			structuredContent: { found: true, route: [], fuel_per_jump },
+		});
+		(w.bot as unknown as { jumpFuel: unknown }).jumpFuel = undefined;
+		const bot = w.bot as unknown as {
+			fuelPerJump: () => Promise<unknown>;
+			rejectReason: (o: Offer) => Promise<string | undefined>;
+		};
+		await bot.fuelPerJump();
+		return bot.rejectReason(job);
+	};
+	expect(await why(60)).toBeUndefined();
+	expect(await why(120)).toBe("out of fuel range");
+});
+
+test("a delivery whose goods now cost more than it pays is dropped", async () => {
+	for (const [ask, dropped] of [
+		[1400, 1],
+		[100, 0],
+	] as const) {
+		const w = fakeWorld([
+			{
+				mission_id: "m1",
+				template_id: "t1",
+				title: "Neural",
+				type: "delivery",
+				percent_complete: 0,
+				rewards: { credits: 5500 },
+				objectives: [
+					{
+						type: "deliver_item",
+						item_id: "matrix",
+						completed: false,
+						current: 0,
+						required: 8,
+						system_id: "a",
+						target_base: "base_a",
+					},
+				],
+			} as unknown as Active,
+		]);
+		w.memory.recordMarket("base_b", [
+			{ itemId: "matrix", ask, askQty: 75, bid: 0, bidQty: 0 },
+		]);
+		await w.bot.tryStep();
+		expect(w.calls.filter((c) => c.endsWith(".abandon_mission"))).toHaveLength(
+			dropped,
+		);
+	}
 });
 
 test("a long dry tour: rests where jobs were found, then tours again", async () => {

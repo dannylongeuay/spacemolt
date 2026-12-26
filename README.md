@@ -203,6 +203,9 @@ The mission runner with role `smuggler` takes smuggling jobs first:
 Customs fine contraband at twice its value (`customsFineMultiplier`; every
 empire bans the same 8 items), so it only takes a job if it could pay the
 fine for everything it would carry: a fine it can't pay means 24h detention.
+About 3.5% of runs are caught (`customsFineRisk`), so that share of the fine
+counts as a cost: a job must pay `missionMinCredits` (200cr) beyond it. That
+rules out poorly paid Starshine and Void Dust, and keeps cheap contraband.
 
 **Fallback work**: smuggling jobs are scarce on some boards, so it fills
 slots with the mission runner's ordinary deliveries and visits, but always
@@ -333,6 +336,8 @@ sell into the bid; anything the bid no longer takes is listed or stored.
 When no run is worth it, it logs why (markets read, spreads, budget, and the
 best run short of the threshold).
 
+Goods are bought only for bids wanting `tradeMinBidQty` (3) units or more, not
+counting what other players are already bringing there (`claimBuyer`).
 The bid is read again just before buying. If it is gone on arrival, the goods
 go to another bid in range (twice at most) or are listed: for `costFloorMs`
 (3 days) they aren't sold under `costFloorShare` (90%) of what they cost.

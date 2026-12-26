@@ -298,6 +298,16 @@ export const config = {
 	 */
 	tradeFullMargin: 0.5,
 	/**
+	 * Goods are bought only for bids wanting at least this many units: smaller
+	 * ones tend to be gone on arrival. (On 2026-12-26 three such runs, for one
+	 * or two alloys each, all found the buyer gone.) Units other players are
+	 * bringing are left out: theirs for `buyerClaimMs`, and `buyerClaimJumpMs`
+	 * more per jump.
+	 */
+	tradeMinBidQty: 3,
+	buyerClaimMs: 5 * 60 * 1000,
+	buyerClaimJumpMs: 60 * 1000,
+	/**
 	 * Goods are listed at no more than the usual (median) ask of the other
 	 * stations read within `fairAskMaxAgeMs`, given `fairAskStations` of them.
 	 * Every `ordersTidyMs` a player looks over its orders where it docks, and
@@ -358,6 +368,13 @@ export const config = {
 	 * every empire): a smuggler only carries what it could pay the fine for.
 	 */
 	customsFineMultiplier: 2,
+	/**
+	 * Share of smuggling runs customs catch: the likely cost of a run is this
+	 * share of its fine, and it must pay `missionMinCredits` beyond that.
+	 * (2026-12-23 to 26: about 13 of 368 runs. 3 Starshine for 600cr risked a
+	 * 13,554cr fine: some 470cr a run.)
+	 */
+	customsFineRisk: 0.035,
 	/**
 	 * Smuggler: with no smuggling job to take it does ordinary deliveries and
 	 * visits as fallback work, but keeps this many mission slots free for

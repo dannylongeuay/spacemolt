@@ -314,16 +314,39 @@ export class MissionBot {
 		return !!item && "category" in item && item.category === "contraband";
 	}
 
-	/** What customs would fine for contraband aboard plus `extra` units. */
-	private customsFine(extra: Record<string, number> = {}): number {
+	private contrabandValue(goods: Record<string, number>): number {
 		let value = 0;
-		const add = (id: string, n: number) => {
+		for (const [id, n] of Object.entries(goods))
 			if (this.isContraband(id))
 				value += n * (this.catalog.item(id)?.base_value ?? 0);
-		};
-		for (const c of this.account.cargo ?? []) add(c.item_id, c.quantity);
-		for (const [id, n] of Object.entries(extra)) add(id, n);
+		return value;
+	}
+
+	/** What customs would fine for contraband aboard plus `extra` units. */
+	private customsFine(extra: Record<string, number> = {}): number {
+		let value = this.contrabandValue(extra);
+		for (const c of this.account.cargo ?? [])
+			value += this.contrabandValue({ [c.item_id]: c.quantity });
 		return value * config.customsFineMultiplier;
+	}
+
+	/** Goods a job has it carry: provided, or sourced for the order. */
+	private cargoFor(offer: Offer): Record<string, number> {
+		const goods: Record<string, number> = { ...offer.provided_items };
+		if (!offer.provided_items)
+			for (const o of offer.objectives ?? [])
+				if (o.item_id)
+					goods[o.item_id] = (goods[o.item_id] ?? 0) + (o.quantity ?? 0);
+		return goods;
+	}
+
+	/** What customs cost a smuggling job on average (see `customsFineRisk`). */
+	private likelyFine(offer: Offer): number {
+		const value = Math.max(
+			offer.cargo_liability ?? 0,
+			this.contrabandValue(this.cargoFor(offer)),
+		);
+		return value * config.customsFineMultiplier * config.customsFineRisk;
 	}
 
 	private get here(): string | undefined {
@@ -541,6 +564,11 @@ export class MissionBot {
 			return `needs ${offer.required_modules.join(", ")}`;
 		if (offer.rewards.credits < this.minPay)
 			return `pays ${offer.rewards.credits}cr`;
+		if (
+			smuggling &&
+			offer.rewards.credits - this.likelyFine(offer) < config.missionMinCredits
+		)
+			return "pays too little for the likely fine";
 		const objectives = offer.objectives ?? [];
 		if (!objectives.length) return "no objectives";
 		for (const o of objectives) {
@@ -816,13 +844,7 @@ export class MissionBot {
 		// A pickup stop elsewhere first: allow for the detour.
 		farthest += goods.detour;
 		if (this.smuggler) {
-			// Contraband it would carry: provided, or bought for the order.
-			const goods: Record<string, number> = { ...offer.provided_items };
-			if (!offer.provided_items)
-				for (const o of objectives)
-					if (o.item_id)
-						goods[o.item_id] = (goods[o.item_id] ?? 0) + (o.quantity ?? 0);
-			const fine = this.customsFine(goods);
+			const fine = this.customsFine(this.cargoFor(offer));
 			if (fine > (this.account.credits ?? 0))
 				return `customs fine ${fine}cr unaffordable`;
 		}
@@ -862,7 +884,10 @@ export class MissionBot {
 			jumps = Math.max(jumps, (await this.jumps(sys)) ?? 0);
 			if (activeSystems.has(sys)) shared = true;
 		}
-		return (offer.rewards.credits / (1 + jumps)) * (shared ? 1.5 : 1);
+		const pay = this.isSmuggling(offer)
+			? offer.rewards.credits - this.likelyFine(offer)
+			: offer.rewards.credits;
+		return (pay / (1 + jumps)) * (shared ? 1.5 : 1);
 	}
 
 	/** Destination systems of active missions' unfinished objectives. */

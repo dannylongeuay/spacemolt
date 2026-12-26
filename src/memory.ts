@@ -135,6 +135,11 @@ export class World {
 		string,
 		{ by: string; until: number }
 	>();
+	/** Units players are bringing to a bid, by station and item, then player. */
+	private readonly buyerClaims = new Map<
+		string,
+		Map<string, { qty: number; until: number }>
+	>();
 	/** Latest pirates met, by system id (kept in the players' action logs). */
 	private readonly pirates = new Map<string, PirateSighting>();
 	private readonly queue = new WriteQueue<WorldPersistence>();
@@ -359,6 +364,34 @@ export class World {
 	releaseBoard(baseId: string, by: string): void {
 		if (this.boardClaims.get(baseId)?.by === by)
 			this.boardClaims.delete(baseId);
+	}
+
+	/** `by` is bringing `qty` of an item to a station's bid, `jumps` away. */
+	claimBuyer(
+		baseId: string,
+		itemId: string,
+		by: string,
+		qty: number,
+		jumps = 0,
+	): void {
+		const key = `${baseId}:${itemId}`;
+		const claims = this.buyerClaims.get(key) ?? new Map();
+		const ms = config.buyerClaimMs + jumps * config.buyerClaimJumpMs;
+		claims.set(by, { qty, until: Date.now() + ms });
+		this.buyerClaims.set(key, claims);
+	}
+
+	/** Units players other than `me` are bringing to a station's bid. */
+	buyerClaimed(baseId: string, itemId: string, me: string): number {
+		let n = 0;
+		for (const [by, c] of this.buyerClaims.get(`${baseId}:${itemId}`) ?? [])
+			if (by !== me && Date.now() <= c.until) n += c.qty;
+		return n;
+	}
+
+	/** `by` sold there, or gave the run up. */
+	releaseBuyer(baseId: string, itemId: string, by: string): void {
+		this.buyerClaims.get(`${baseId}:${itemId}`)?.delete(by);
 	}
 
 	/**

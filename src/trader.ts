@@ -43,13 +43,16 @@ export interface TraderOptions {
  * goods the player stored earlier to a station that bids for them. Plans one
  * run at a time, worth at least `tradeMinProfit` after `tradeJumpCost` per
  * jump, best profit per jump first; each `step` flies one leg of it.
- * Contraband is never traded (customs).
+ * Contraband is never traded (customs). Units other players are bringing to a
+ * bid are left to them.
  */
 export class Trader {
 	plan?: TradePlan;
 	/** Our stored goods per station (base id -> item -> units), and when read. */
 	private stored = new Map<string, Map<string, number>>();
 	private storedAt = 0;
+	/** The bid claimed for the current plan (see `setPlan`). */
+	private claim?: { baseId: string; itemId: string };
 	private readonly account: Account;
 	private readonly memory: Memory;
 	private readonly catalog: Catalog;
@@ -67,6 +70,32 @@ export class Trader {
 	private spend(budget: number, ask: number, bid: number): number {
 		const margin = Math.max(0, bid / ask - 1);
 		return budget * Math.min(1, margin / config.tradeFullMargin);
+	}
+
+	/** Who this is, among the players sharing the world. */
+	private get player(): string {
+		return this.account.player?.username ?? this.account.id ?? "";
+	}
+
+	/** Units a station bids for that no other player is bringing. */
+	private bidLeft(baseId: string, q: Quote): number {
+		const { world } = this.memory;
+		return Math.max(
+			0,
+			q.bidQty - world.buyerClaimed(baseId, q.itemId, this.player),
+		);
+	}
+
+	/** Take up a plan, claiming its bid, or drop the current one. */
+	private setPlan(p: TradePlan | undefined): void {
+		const { world } = this.memory;
+		if (this.claim)
+			world.releaseBuyer(this.claim.baseId, this.claim.itemId, this.player);
+		this.claim = undefined;
+		this.plan = p;
+		if (!p?.to.baseId) return;
+		this.claim = { baseId: p.to.baseId, itemId: p.itemId };
+		world.claimBuyer(p.to.baseId, p.itemId, this.player, p.qty, p.jumps);
 	}
 
 	private isContraband(itemId: string): boolean {
@@ -226,9 +255,11 @@ export class Trader {
 					if (b === a) continue;
 					const qB = markets.get(b.poi.baseId as string)?.get(qA.itemId);
 					if (!qB || qB.bid <= qA.ask) continue;
+					const wanted = this.bidLeft(b.poi.baseId as string, qB);
+					if (wanted < config.tradeMinBidQty) continue;
 					const qty = Math.min(
 						qA.askQty,
-						qB.bidQty,
+						wanted,
 						room(qA.itemId),
 						Math.floor(this.spend(budget, qA.ask, qB.bid) / qA.ask),
 					);
@@ -254,7 +285,11 @@ export class Trader {
 					const qB = markets.get(b.poi.baseId as string)?.get(itemId);
 					if (!qB || qB.bid <= 0) continue;
 					if (qB.bid < this.memory.costFloor(itemId)) continue;
-					const qty = Math.min(have, qB.bidQty, room(itemId));
+					const qty = Math.min(
+						have,
+						this.bidLeft(b.poi.baseId as string, qB),
+						room(itemId),
+					);
 					if (qty <= 0) continue;
 					consider(
 						{
@@ -284,7 +319,7 @@ export class Trader {
 	/** Have a plan (finding one if needed)? */
 	async ready(): Promise<boolean> {
 		if (this.plan) return true;
-		this.plan = await this.find();
+		this.setPlan(await this.find());
 		if (this.plan) log.info(`trade: ${describe(this.plan)}`);
 		return !!this.plan;
 	}
@@ -304,7 +339,7 @@ export class Trader {
 			else await this.deliver(p);
 		} catch (err) {
 			log.info(`trade: ${errMsg(err)}; dropping the run`);
-			this.plan = undefined;
+			this.setPlan(undefined);
 			throw err;
 		}
 		return true;
@@ -337,10 +372,11 @@ export class Trader {
 				await readMarket(this.account, this.memory, p.to.baseId)
 			)?.find((x) => x.itemId === p.itemId);
 			if (there) p.sellAt = there.bid;
+			const wanted = there ? this.bidLeft(p.to.baseId as string, there) : p.qty;
 			const qty = Math.min(
 				p.qty,
 				room,
-				there ? there.bidQty : p.qty,
+				wanted >= config.tradeMinBidQty ? wanted : 0,
 				q?.askQty ?? 0,
 				q && q.ask > 0
 					? Math.floor(this.spend(this.opts.budget(), q.ask, p.sellAt) / q.ask)
@@ -353,9 +389,9 @@ export class Trader {
 					config.tradeMinProfit / 2
 			) {
 				log.info(
-					`trade: ${p.itemId} at ${p.from.name} is no longer worth it (ask ${q?.ask ?? "none"}); dropping the run`,
+					`trade: ${p.itemId} at ${p.from.name} is no longer worth it (ask ${q?.ask ?? "none"}, bid ${p.sellAt} for ${wanted}); dropping the run`,
 				);
-				this.plan = undefined;
+				this.setPlan(undefined);
 				return;
 			}
 			await this.pilot.s.buy({ id: p.itemId, quantity: qty });
@@ -365,7 +401,7 @@ export class Trader {
 		const got = this.pilot.inCargo(p.itemId) - before;
 		if (got <= 0) {
 			log.info(`trade: got no ${p.itemId} at ${p.from.name}; dropping the run`);
-			this.plan = undefined;
+			this.setPlan(undefined);
 			return;
 		}
 		log.info(
@@ -373,6 +409,7 @@ export class Trader {
 		);
 		p.qty = got;
 		p.loaded = true;
+		this.setPlan(p);
 	}
 
 	/**
@@ -390,8 +427,10 @@ export class Trader {
 		for (const { poi, n } of this.stations()) {
 			if (poi.baseId === p.to.baseId) continue;
 			const q = (await this.marketOf(poi.baseId as string))?.get(p.itemId);
-			if (!q || q.bid < floor || q.bidQty <= 0) continue;
-			const net = Math.min(have, q.bidQty) * q.bid - n * config.tradeJumpCost;
+			if (!q || q.bid < floor) continue;
+			const wanted = this.bidLeft(poi.baseId as string, q);
+			if (wanted <= 0) continue;
+			const net = Math.min(have, wanted) * q.bid - n * config.tradeJumpCost;
 			if (net > 0 && (!best || net > best.net))
 				best = { poi, n, bid: q.bid, net };
 		}
@@ -423,7 +462,7 @@ export class Trader {
 		);
 		const qty = Math.min(have, q?.bidQty ?? 0);
 		if (have > 0 && (q?.bid ?? 0) < this.memory.costFloor(p.itemId)) {
-			this.plan = await this.reroute(p, have);
+			this.setPlan(await this.reroute(p, have));
 			if (this.plan) return;
 		} else if (q && qty > 0 && q.bid > 0) {
 			const r = await this.pilot.s.sell({ id: p.itemId, quantity: qty });
@@ -454,6 +493,7 @@ export class Trader {
 			);
 			await sellCargo(this.account, this.memory, this.catalog, keep);
 		}
+		this.setPlan(undefined);
 	}
 }
 

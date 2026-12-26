@@ -562,6 +562,45 @@ describe("trader", () => {
 		expect(await trader.find()).toBeUndefined();
 	});
 
+	test("buys nothing for a bid wanting one or two units", async () => {
+		for (const [bidQty, qty] of [
+			[2, undefined],
+			[3, 3],
+		] as const) {
+			const w = fakeWorld();
+			w.memory.recordMarket("base_a", [quote("alloy", 545, 0)]);
+			w.memory.recordMarket("base_b", [{ ...quote("alloy", 0, 2064), bidQty }]);
+			const trader = new Trader(w.pilot, {
+				range: () => 2,
+				budget: () => 9000,
+			});
+			expect((await trader.find())?.qty).toBe(qty as number);
+		}
+	});
+
+	test("leaves a bid to the player already bringing goods to it", async () => {
+		const w = fakeWorld();
+		w.memory.recordMarket("base_a", [quote("gadget", 10, 0)]);
+		w.memory.recordMarket("base_b", [quote("gadget", 0, 30)]);
+		const trader = new Trader(w.pilot, { range: () => 2, budget: () => 400 });
+		w.world.claimBuyer("base_b", "gadget", "Skip", 98);
+		expect(await trader.find()).toBeUndefined();
+		// Room for both, less what the other brings.
+		w.world.claimBuyer("base_b", "gadget", "Skip", 65);
+		expect((await trader.find())?.qty).toBe(35);
+		w.world.releaseBuyer("base_b", "gadget", "Skip");
+		// Its own claim doesn't count against it, and shows to the others.
+		expect(await trader.ready()).toBe(true);
+		expect(w.world.buyerClaimed("base_b", "gadget", "Skip")).toBe(40);
+		expect((await trader.find())?.qty).toBe(40);
+		// Giving the run up frees the bid.
+		w.handlers.view_market = () => {
+			throw new Error("no reply");
+		};
+		await expect(trader.step()).rejects.toThrow();
+		expect(w.world.buyerClaimed("base_b", "gadget", "Skip")).toBe(0);
+	});
+
 	test("a thin margin gets a small load, a wide one the full budget", async () => {
 		const plan = async (bid: number) => {
 			const w = fakeWorld();
@@ -1388,4 +1427,34 @@ describe("hunter", () => {
 		expect(next.rejectReason(bounty)).toBeUndefined();
 		expect(next.nextGround(true)?.poi?.id).toBe("belt_b");
 	});
+});
+
+test("a smuggler skips jobs that pay too little for the likely fine", () => {
+	const w = fakeWorld();
+	const bot = w.bot as unknown as {
+		smuggler: boolean;
+		fixer: { debt: number; available: number };
+		kindReason: (o: unknown) => string | null | undefined;
+	};
+	Object.defineProperty(bot, "smuggler", { value: true });
+	bot.fixer = { debt: 0, available: 10_000 };
+	const why = (pay: number, cargo_liability: number) =>
+		bot.kindReason({
+			mission_id: "smuggling_courier_x~1",
+			type: "smuggling",
+			title: "Courier Run",
+			rewards: { credits: pay },
+			cargo_liability,
+			provided_items: { goods: 3 },
+			objectives: [
+				{ type: "deliver_item", system_id: "b", target_base: "base_b" },
+			],
+			expires_in_ticks: 0,
+		});
+	const no = "pays too little for the likely fine";
+	// Starshine; Void Dust poorly and well paid; Hot Cell.
+	expect(why(600, 6777)).toBe(no);
+	expect(why(500, 5000)).toBe(no);
+	expect(why(1280, 4800)).toBeUndefined();
+	expect(why(300, 687)).toBeUndefined();
 });

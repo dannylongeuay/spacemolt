@@ -88,7 +88,9 @@ interface Pick {
  * jobs whose customs fine it could pay if caught are taken, and fixer debt is
  * repaid when it can afford to. With no smuggling job to take, it does
  * ordinary deliveries and visits as fallback work, keeping
- * `smugglerOpenSlots` mission slots free for smuggling jobs.
+ * `smugglerOpenSlots` mission slots free for smuggling jobs. Players whose
+ * profile says `smuggles` take them by the same rules, but only with no other
+ * mission to run or take.
  */
 export class MissionBot {
 	private readonly account: Account;
@@ -109,7 +111,7 @@ export class MissionBot {
 	private localFrom?: string;
 	/** Starter mode: visit jobs still have somewhere to go. */
 	private starterPending = true;
-	/** Takes smuggling jobs only (role "smuggler"). */
+	/** Takes smuggling jobs first (role "smuggler"). */
 	private readonly smuggler: boolean;
 	/** Fixer account as of the last board read. */
 	private fixer: Fixer = { debt: 0, available: 0 };
@@ -298,6 +300,21 @@ export class MissionBot {
 
 	private isSmuggling(m: { type: string }): boolean {
 		return /smuggl/i.test(m.type);
+	}
+
+	/** Takes smuggling jobs, first or when it has nothing else to do. */
+	private get takesSmuggling(): boolean {
+		return (
+			this.smuggler || (!!this.profile.smuggles && this.mode !== "starter")
+		);
+	}
+
+	/** The skill level a kind of job was refused for, while the pilot lacks it. */
+	private skillGate(offer: Offer): string | undefined {
+		const gate = this.skillGates.get(this.kindOf(offer));
+		return gate && (this.skills.get(gate.skill) ?? 0) < gate.level
+			? `needs ${gate.skill} ${gate.level}`
+			: undefined;
 	}
 
 	/**
@@ -520,12 +537,11 @@ export class MissionBot {
 	 */
 	private kindReason(offer: Offer): string | null | undefined {
 		if (this.skip.has(skipKey(offer))) return "given up before";
-		const gate = this.skillGates.get(this.kindOf(offer));
-		if (gate && (this.skills.get(gate.skill) ?? 0) < gate.level)
-			return `needs ${gate.skill} ${gate.level}`;
+		const gate = this.skillGate(offer);
+		if (gate) return gate;
 		// A smuggler takes smuggling jobs by its own rules, and other jobs (its
 		// fallback work) by the mission runner's.
-		const smuggling = this.smuggler && this.isSmuggling(offer);
+		const smuggling = this.takesSmuggling && this.isSmuggling(offer);
 		if (this.mode === "starter") {
 			if (!this.isStarterJob(offer)) return "not a starter job";
 			if (offer.required_modules?.length)
@@ -536,6 +552,7 @@ export class MissionBot {
 			if (this.isMarketJob(offer)) return null;
 		} else if (
 			this.mode === "explorer" &&
+			!smuggling &&
 			// From reach 1 an explorer takes ordinary deliveries and visits too.
 			(this.reach.level < 1 ||
 				this.isMarketJob(offer) ||
@@ -676,7 +693,10 @@ export class MissionBot {
 		const jobs = offers
 			.flatMap((o) => {
 				const e = this.estimate(o, at);
-				return e?.sure ? [{ ...e, profit: o.rewards.credits - e.cost }] : [];
+				const fine = this.isSmuggling(o) ? this.likelyFine(o) : 0;
+				return e?.sure
+					? [{ ...e, profit: o.rewards.credits - e.cost - fine }]
+					: [];
 			})
 			.sort((a, b) => b.profit - a.profit);
 		for (const j of jobs) {
@@ -843,7 +863,7 @@ export class MissionBot {
 		if (typeof goods === "string") return goods;
 		// A pickup stop elsewhere first: allow for the detour.
 		farthest += goods.detour;
-		if (this.smuggler) {
+		if (this.takesSmuggling) {
 			const fine = this.customsFine(this.cargoFor(offer));
 			if (fine > (this.account.credits ?? 0))
 				return `customs fine ${fine}cr unaffordable`;
@@ -1194,6 +1214,8 @@ export class MissionBot {
 			log.info(
 				`skipping "${kind}" jobs until ${gate.skill} reaches level ${gate.level}`,
 			);
+			// The gate holds it back; once the pilot has the level, it is wanted.
+			if ((this.skills.get(gate.skill) ?? 0) < gate.level) return undefined;
 		}
 		this.skip.add(typeof offer === "string" ? offer : skipKey(offer));
 		return undefined;
@@ -1474,7 +1496,7 @@ export class MissionBot {
 				),
 			);
 		const route = this.activeSystems(missions.active);
-		const doable: { offer: Offer; score: number }[] = [];
+		let doable: { offer: Offer; score: number }[] = [];
 		const skipped = new Tally();
 		for (const offer of offers) {
 			const why =
@@ -1483,6 +1505,18 @@ export class MissionBot {
 					: await this.rejectReason(offer);
 			if (why) skipped.add(why);
 			else doable.push({ offer, score: await this.score(offer, route) });
+		}
+		// To the others, smuggling is for when there is nothing else to do.
+		if (!this.smuggler) {
+			const other = doable.filter((d) => !this.isSmuggling(d.offer));
+			if (
+				other.length ||
+				missions.active.some((m) => this.isWork(m) && !this.isSmuggling(m))
+			) {
+				for (let n = doable.length - other.length; n > 0; n--)
+					skipped.add("smuggling, but has other work");
+				doable = other;
+			}
 		}
 		// A smuggler takes smuggling jobs first; other jobs are fallback work.
 		doable.sort(
@@ -1500,6 +1534,8 @@ export class MissionBot {
 		let fallbackRoom = Math.max(0, free - kept);
 		for (const { offer } of doable) {
 			if (taken >= free) break;
+			// Another of its kind was just refused.
+			if (this.skillGate(offer)) continue;
 			const fallback = this.smuggler && !this.isSmuggling(offer);
 			if (fallback && fallbackRoom <= 0) continue;
 			// Each courier run takes its share of the fixer allowance.
@@ -1543,15 +1579,21 @@ export class MissionBot {
 	}
 
 	/**
+	 * A mission it flies for: not mining contracts, market practice left from
+	 * bootstrapping or a hunter's hunts.
+	 */
+	private isWork(m: Active): boolean {
+		return !isMining(m.type) && !this.isMarketJob(m) && !this.isHunt(m);
+	}
+
+	/**
 	 * A board read (or passed with full slots): one with nothing for it while
 	 * idle counts toward a dry tour. Mining contracts and market practice left
 	 * from bootstrapping are not work it does: holding them still leaves it
 	 * idle.
 	 */
 	private noteBoard(taken: number, active: Active[]): void {
-		const working = active.filter(
-			(m) => !isMining(m.type) && !this.isMarketJob(m) && !this.isHunt(m),
-		).length;
+		const working = active.filter((m) => this.isWork(m)).length;
 		this.dryBoards = taken || working ? 0 : this.dryBoards + 1;
 		if (taken || working) {
 			this.toured = 0;
@@ -1993,7 +2035,7 @@ export class MissionBot {
 		if (await this.shipyardTrip(missions.active)) return true;
 		if (await this.fillSlots(missions)) missions = await desk.missions();
 		if (await this.vet(missions.active)) missions = await desk.missions();
-		if (this.smuggler) await this.repayFixer();
+		if (this.takesSmuggling) await this.repayFixer();
 		// Goods for deliveries (also ones held over from an earlier run), then
 		// hand in whatever those goods completed.
 		await this.stockUp(missions.active);

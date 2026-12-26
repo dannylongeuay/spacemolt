@@ -279,6 +279,12 @@ export class MinerBot {
 			log.error("contracts:", errMsg(err));
 			return undefined;
 		});
+		// Contraband aboard is a smuggling job's, lent by the fixer: never sell it.
+		for (const c of this.account.cargo ?? []) {
+			const item = this.catalog.item(c.item_id);
+			if (item && "category" in item && item.category === "contraband")
+				this.keep.add(c.item_id);
+		}
 		const load = this.sellableCargo;
 		const sold = await sellCargo(
 			this.account,

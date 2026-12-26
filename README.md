@@ -211,6 +211,11 @@ rules out poorly paid Starshine and Void Dust, and keeps cheap contraband.
 slots with the mission runner's ordinary deliveries and visits, but always
 keeps `smugglerOpenSlots` (2) slots free for the next smuggling job.
 
+Players whose profile says `smuggles` (Dean, Solo and Skip) take smuggling
+jobs by the same rules, but only when they have no other mission to run or
+take. Courier runs need smuggling level 2: starter jobs like "No Questions
+Asked" and "Across the Line" lead there.
+
 Black-market orders, creature-part requests and other one-off offers carry
 no `template_id`; every player accepts those by `mission_id` (`id`), which
 is the only way the server finds them.

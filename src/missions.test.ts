@@ -1458,3 +1458,96 @@ test("a smuggler skips jobs that pay too little for the likely fine", () => {
 	expect(why(1280, 4800)).toBeUndefined();
 	expect(why(300, 687)).toBeUndefined();
 });
+
+describe("smuggling as spare work", () => {
+	const offer = (id: string, type: string, extra: object = {}) => ({
+		mission_id: id,
+		type,
+		title: `Job ${id}`,
+		rewards: { credits: 1000 },
+		objectives: [
+			{ type: "visit_system", system_id: "b", target_base: "base_b" },
+		],
+		expires_in_ticks: 0,
+		...extra,
+	});
+	const courier = (n: number) =>
+		offer(`smuggling_courier_${n}~1`, "smuggling", {
+			cargo_liability: 500,
+			provided_items: { hot_cell: 5 },
+		});
+	/** Reads a board with these offers; returns the ids it tried to accept. */
+	const board = (offers: object[], smuggles = true) => {
+		const w = fakeWorld();
+		Object.assign(w.pilot.profile, { smuggles });
+		w.handlers.get_missions = () => ({
+			structuredContent: {
+				missions: offers,
+				fixer: { debt: 0, available: 2500 },
+			},
+		});
+		const tried: string[] = [];
+		const bot = w.bot as unknown as {
+			desk: { accept: (o: { mission_id: string }) => Promise<object> };
+			fillSlots: (m: object) => Promise<number>;
+			boardReadAt: Map<string, number>;
+		};
+		let error: string | undefined;
+		bot.desk.accept = async (o) => {
+			tried.push(o.mission_id);
+			return error ? { error } : { missionId: o.mission_id };
+		};
+		const read = async (active: object[] = []) => {
+			tried.length = 0;
+			bot.boardReadAt.clear();
+			await bot.fillSlots({ active, max_missions: 5 });
+			return [...tried];
+		};
+		return { w, read, refuse: (e?: string) => (error = e) };
+	};
+
+	test("only where the profile allows it", async () => {
+		expect(await board([courier(1)]).read()).toEqual(["smuggling_courier_1~1"]);
+		expect(await board([courier(1)], false).read()).toEqual([]);
+	});
+
+	test("not with another job to take or to run", async () => {
+		const both = board([courier(1), offer("visit", "delivery")]);
+		expect(await both.read()).toEqual(["visit"]);
+		const running = {
+			mission_id: "m",
+			title: "Running",
+			type: "delivery",
+			percent_complete: 0,
+			rewards: { credits: 500 },
+			objectives: [
+				{
+					type: "visit_system",
+					system_id: "b",
+					completed: false,
+					current: 0,
+					required: 1,
+				},
+			],
+		};
+		const b = board([courier(1)]);
+		expect(await b.read([running])).toEqual([]);
+		expect(await b.read([{ ...running, type: "smuggling" }])).toEqual([
+			"smuggling_courier_1~1",
+		]);
+	});
+
+	test("refused for a skill: tries one, and again once it has the level", async () => {
+		const b = board([courier(1), courier(2)]);
+		let level = 0;
+		b.w.handlers.get_skills = () => ({
+			structuredContent: { skills: { smuggling: { level } } },
+		});
+		b.refuse("Courier runs require smuggling level 2.");
+		expect(await b.read()).toHaveLength(1);
+		expect(await b.read()).toEqual([]);
+		level = 2;
+		b.refuse(undefined);
+		expect(await b.read()).toHaveLength(2);
+	});
+});

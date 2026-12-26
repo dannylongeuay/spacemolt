@@ -24,6 +24,11 @@ export interface Profile {
 	 * (default `config.bootstrapCredits`; miners never switch).
 	 */
 	bootstrapCredits?: number;
+	/**
+	 * Takes smuggling jobs too, when it has no other mission to run (the role
+	 * "smuggler" takes them first).
+	 */
+	smuggles?: boolean;
 	/** Hunter: take bounties on and attack pirates up to this tier (default 1). */
 	maxPirateTier?: number;
 }
@@ -39,6 +44,7 @@ export const players: Record<string, Profile> = {
 		homeSystem: "haven",
 		maxJumps: 2,
 		missionJumps: 4,
+		smuggles: true,
 	},
 	/**
 	 * Solarian mission runner: keeps mission slots full of deliveries and
@@ -49,6 +55,7 @@ export const players: Record<string, Profile> = {
 		empire: "solarian",
 		homeSystem: "sol",
 		maxJumps: 4,
+		smuggles: true,
 	},
 	/**
 	 * Voidborn smuggler: courier runs and black-market orders, carrying
@@ -73,6 +80,7 @@ export const players: Record<string, Profile> = {
 		homeSystem: "horizon",
 		maxJumps: 6,
 		bootstrapCredits: 0,
+		smuggles: true,
 	},
 	/**
 	 * Crimson hunter: hunts wildlife and NPC pirates for bounties and loot,

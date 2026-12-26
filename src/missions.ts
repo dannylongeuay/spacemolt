@@ -32,7 +32,12 @@ import type { Pilot } from "./pilot.ts";
 import { bootstrapGoal, capitals, type Profile } from "./players.ts";
 import { Reach } from "./reach.ts";
 import { idle } from "./stats.ts";
-import { type Catalog, recordMarketPrices, sellCargo } from "./trade.ts";
+import {
+	type Catalog,
+	recordMarketPrices,
+	sellCargo,
+	tidyOrders,
+} from "./trade.ts";
 
 /** Mission kinds the runner does not take: combat, smuggling, salvage, pooled. */
 const UNSUPPORTED =
@@ -195,6 +200,8 @@ export class MissionBot {
 	fallback?: (tradeOnly?: boolean) => Promise<boolean>;
 	/** Whether to take new missions (off while a miner winds them down). */
 	takeJobs: () => boolean = () => true;
+	/** Least a trip to a board beyond its range should earn. */
+	tripMinProfit = config.boardTripMinProfit;
 	/** Flying for a mission, as of the last step. */
 	flying = false;
 	/** When it last turned to fallback work. */
@@ -681,8 +688,7 @@ export class MissionBot {
 			if (!this.memory.canDock(poi.baseId)) continue;
 			const seen = world.board(poi.baseId, config.sharedBoardMs);
 			if (!seen || seen.at <= (this.boardReadAt.get(poi.baseId) ?? 0)) continue;
-			if (world.boardClaimed(poi.baseId, this.player, config.boardClaimMs))
-				continue;
+			if (world.boardClaimed(poi.baseId, this.player)) continue;
 			if (
 				now - (this.wastedTrips.get(poi.baseId) ?? 0) <
 				config.boardTripRetryMs
@@ -698,15 +704,14 @@ export class MissionBot {
 			const net =
 				this.boardWorth(seen.offers, poi, freeSlots(missions)) -
 				n * config.tradeJumpCost;
-			if (net < (near ? config.restMinProfit : config.boardTripMinProfit))
-				continue;
+			if (net < (near ? config.restMinProfit : this.tripMinProfit)) continue;
 			if (!best || net / (1 + n) > best.net / (1 + best.n))
 				best = { poi, n, net };
 		}
 		if (!best) return false;
 		const { poi, n, net } = best;
 		if (n > this.range) this.boardTripAt = now;
-		if (poi.baseId) world.claimBoard(poi.baseId, this.player);
+		if (poi.baseId) world.claimBoard(poi.baseId, this.player, n);
 		this.boardTripTo = poi.baseId;
 		log.info(
 			`nothing doable here; going to the board at ${poi.name}, ${n} jumps away (jobs there worth ~${Math.round(net)}cr)`,
@@ -1503,6 +1508,7 @@ export class MissionBot {
 			}
 		}
 		this.clearReservations();
+		this.memory.world.releaseBoard(baseId, this.player);
 		this.noteBoard(taken, missions.active);
 		if (this.boardTripTo === baseId) {
 			this.boardTripTo = undefined;
@@ -1880,7 +1886,7 @@ export class MissionBot {
 				: config.boardRefreshMs;
 		const world = this.memory.world;
 		let passed = 0;
-		let best: { poi: PoiInfo; score: number } | undefined;
+		let best: { poi: PoiInfo; n: number; score: number } | undefined;
 		for (const poi of this.memory.pois()) {
 			if (!poi.baseId || poi.baseId === this.dockedBase) continue;
 			if (!this.memory.canDock(poi.baseId)) continue;
@@ -1901,18 +1907,19 @@ export class MissionBot {
 					passed++;
 					continue;
 				}
+				// Another player is on its way to take those jobs.
+				if (world.boardClaimed(poi.baseId, this.player)) continue;
 				score -= config.boardDetourJumps;
-			} else if (
-				world.boardClaimed(poi.baseId, this.player, config.boardClaimMs)
-			)
+			} else if (world.boardClaimed(poi.baseId, this.player))
 				score += config.boardDetourJumps;
-			if (!best || score < best.score) best = { poi, score };
+			if (!best || score < best.score) best = { poi, n, score };
 		}
 		if (passed)
 			log.info(
 				`${passed} board(s) read by other players have nothing for it: not going there`,
 			);
-		if (best?.poi.baseId) world.claimBoard(best.poi.baseId, this.player);
+		if (best?.poi.baseId)
+			world.claimBoard(best.poi.baseId, this.player, best.n);
 		return best?.poi;
 	}
 
@@ -1946,6 +1953,7 @@ export class MissionBot {
 		}
 		await this.pilot.repairAndRefuel();
 		await recordMarketPrices(this.account, this.memory).catch(() => {});
+		await tidyOrders(this.account, this.memory, this.catalog);
 		await this.sellSpare(await this.desk.missions());
 
 		const desk = this.desk;

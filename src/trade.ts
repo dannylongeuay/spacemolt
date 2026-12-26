@@ -21,7 +21,7 @@ export async function sellCargo(
 ): Promise<number> {
 	if (!account.location?.docked_at) return 0;
 	const market = account.commands.spacemolt_market;
-	await cancelExtraOrders(account, catalog);
+	await tidyOrders(account, memory, catalog);
 	let soldUnits = 0;
 
 	for (const item of [...(account.cargo ?? [])]) {
@@ -70,7 +70,12 @@ export async function sellCargo(
 		if (!mine) {
 			const ask = listing?.best_sell ?? 0;
 			const price = Math.max(
-				ask > 0 ? ask - config.undercutBy : baseValue,
+				Math.min(
+					ask > 0 ? ask - config.undercutBy : baseValue,
+					// One dear seller here is no guide to what buyers pay.
+					memory.world.fairAsk(item.item_id, account.location.docked_at) ??
+						Number.POSITIVE_INFINITY,
+				),
 				Math.ceil(floor),
 				1,
 			);
@@ -107,24 +112,26 @@ export async function sellCargo(
 	return soldUnits;
 }
 
-/** Stations whose orders each account has already tidied this run. */
-const tidied = new WeakMap<Account, Set<string>>();
+/** When each account last tidied its orders, by station. */
+const tidied = new WeakMap<Account, Map<string, number>>();
 
 /**
  * Cancel our extra sell orders at the docked station, keeping the newest one
  * per item: older bots listed every load, piling up thousands of units at
- * 1-2cr that nobody buys. Runs once per station per process.
+ * 1-2cr that nobody buys. Orders asking far more than other stations do are
+ * marked down. Runs every `ordersTidyMs` per station.
  */
-async function cancelExtraOrders(
+export async function tidyOrders(
 	account: Account,
+	memory: Memory,
 	catalog: Catalog,
 ): Promise<void> {
 	const baseId = account.location?.docked_at;
 	if (!baseId) return;
-	const done = tidied.get(account) ?? new Set<string>();
+	const done = tidied.get(account) ?? new Map<string, number>();
 	tidied.set(account, done);
-	if (done.has(baseId)) return;
-	done.add(baseId);
+	if (Date.now() - (done.get(baseId) ?? 0) < config.ordersTidyMs) return;
+	done.set(baseId, Date.now());
 
 	const market = account.commands.spacemolt_market;
 	try {
@@ -148,6 +155,18 @@ async function cancelExtraOrders(
 			kept.add(o.item_id); // Newest first: this one stays.
 			return false;
 		});
+		for (const o of orders) {
+			if (o.remaining <= 0 || o.faction_order || extra.includes(o)) continue;
+			const fair = memory.world.fairAsk(o.item_id, baseId);
+			if (fair === undefined || o.price_each <= fair * config.overpricedBy)
+				continue;
+			const price = Math.max(fair, Math.ceil(memory.costFloor(o.item_id)), 1);
+			if (price >= o.price_each) continue;
+			await market.modify_order({ order_id: o.order_id, price_each: price });
+			log.info(
+				`marked ${o.remaining} ${itemName(catalog, o.item_id)} down from ${o.price_each}cr to ${price}cr, as asked elsewhere`,
+			);
+		}
 		if (!extra.length) return;
 
 		const units = new Map<string, number>();

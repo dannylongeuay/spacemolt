@@ -133,6 +133,8 @@ export const config = {
 	sharedBoardMs: 20 * 60 * 1000,
 	boardDetourJumps: 3,
 	boardClaimMs: 5 * 60 * 1000,
+	/** ...and for this much longer per jump it has to fly there. */
+	boardClaimJumpMs: 60 * 1000,
 	/**
 	 * A mission runner with nothing to do in its range flies up to
 	 * `boardTripJumps` to a board another player read within `sharedBoardMs`,
@@ -144,6 +146,8 @@ export const config = {
 	boardTripJumps: 30,
 	boardTripMs: 30 * 60 * 1000,
 	boardTripMinProfit: 5000,
+	/** A hunter on missions has little else to do: it goes for less. */
+	hunterTripMinProfit: 2000,
 	/** ...and not to a board it flew to for nothing within this time. */
 	boardTripRetryMs: 3 * 60 * 60 * 1000,
 	/** Mission runner: ask the server what a jump burns this often. */
@@ -287,6 +291,23 @@ export const config = {
 	tradeMinProfit: 500,
 	tradeBudgetShare: 0.25,
 	/**
+	 * A run with a thinner margin (bid over ask) than this may spend only its
+	 * share of that budget: at 10%, a fifth. The bid may be gone on arrival, and
+	 * then the load is stuck. (On 2026-12-26 Solo put 30,602cr into alloy to
+	 * make 2,000cr; the buyer left while it flew there.)
+	 */
+	tradeFullMargin: 0.5,
+	/**
+	 * Goods are listed at no more than the usual (median) ask of the other
+	 * stations read within `fairAskMaxAgeMs`, given `fairAskStations` of them.
+	 * Every `ordersTidyMs` a player looks over its orders where it docks, and
+	 * marks down those over `overpricedBy` times that.
+	 */
+	fairAskMaxAgeMs: 24 * 60 * 60 * 1000,
+	fairAskStations: 3,
+	ordersTidyMs: 6 * 60 * 60 * 1000,
+	overpricedBy: 1.25,
+	/**
 	 * Goods bought to trade aren't sold for less than this share of their cost
 	 * for `costFloorMs`: they go to a better bid in range, or are listed.
 	 */
@@ -352,6 +373,14 @@ export const config = {
 	huntTrialMs: 60 * 60 * 1000,
 	huntMinIncome: 1000,
 	huntMissionsMs: 6 * 60 * 60 * 1000,
+	/**
+	 * Only pirates pay: it hunts while a player met some within its reach in
+	 * the last `pirateSeenMs`, and otherwise runs missions, looking again every
+	 * `huntProspectMs`. (By 2026-12-26 Cutt had taken pirate bounties ten times
+	 * without meeting one.)
+	 */
+	pirateSeenMs: 48 * 60 * 60 * 1000,
+	huntProspectMs: 30 * 60 * 1000,
 	/** Hunter: re-check a hunting ground for quarry after this long. */
 	huntRecheckMs: 20 * 60 * 1000,
 	/** Hunter: give up charting a system after this many failed trips. */

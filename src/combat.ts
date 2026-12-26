@@ -238,8 +238,10 @@ export class CombatBot {
 		for (const o of objs) {
 			if (o.target_player) return "targets a player";
 			if (/leviathan/i.test(o.description ?? "")) return "leviathan";
-			if (PIRATE_OBJECTIVE.test(o.type) && tierOf(o.pirate_tier) > this.maxTier)
+			if (!PIRATE_OBJECTIVE.test(o.type)) continue;
+			if (tierOf(o.pirate_tier) > this.maxTier)
 				return `tier-${tierOf(o.pirate_tier)} pirates`;
+			if (!this.piratesInReach()) return "no pirates met in reach";
 		}
 		return undefined;
 	}
@@ -474,11 +476,27 @@ export class CombatBot {
 		}
 	}
 
+	/** Did a player meet pirates lately in a system this hunter could reach? */
+	piratesInReach(): boolean {
+		return [...this.widest().keys()].some((id) =>
+			this.memory.world.piratesIn(id),
+		);
+	}
+
+	/** Systems within its range at full reach, with their distance. */
+	private widest(): Map<string, number> {
+		return this.memory.distances(
+			this.home,
+			this.profile.maxJumps + config.reachMaxLevelOther * config.roamJumps,
+		);
+	}
+
 	/**
 	 * The next place to look for quarry: the nearest asteroid belt not
 	 * checked lately. With a pirate bounty open, belts in lawless systems
 	 * (where pirates roam) come first; otherwise policed ones, preferring
-	 * belts where hunted species were seen. An uncharted system in range is
+	 * belts where hunted species were seen. Where a player met pirates lately
+	 * comes before all else, as far as full reach. An uncharted system in range is
 	 * returned as a system to chart.
 	 */
 	private nextGround(
@@ -490,14 +508,24 @@ export class CombatBot {
 			this.profile.maxJumps + this.reach.jumps,
 		);
 		let best: { poi?: PoiInfo; systemId: string; score: number } | undefined;
+		if (wantPirates)
+			for (const [id, n] of this.widest())
+				if (this.memory.world.piratesIn(id)) range.set(id, n);
 		for (const [systemId, jumps] of range) {
+			const met = wantPirates
+				? this.memory.world.piratesIn(systemId)
+				: undefined;
 			const sys = this.memory.system(systemId);
 			const lawless = this.lawless(systemId);
 			// Lawless space only when pirates are wanted.
 			if (lawless && !wantPirates) continue;
 			// Belts near home are due again all the time: unless policed ones
 			// lose ground while nothing pays, it never gets to the lawless ones.
-			const bias = wantPirates === lawless ? 0 : 3 * (1 + this.reach.level);
+			const bias = met
+				? -100
+				: wantPirates === lawless
+					? 0
+					: 3 * (1 + this.reach.level);
 			if (!sys) {
 				if (this.skip.has(`system:${systemId}`)) continue;
 				const score = jumps + bias + 0.5;
@@ -506,7 +534,8 @@ export class CombatBot {
 			}
 			for (const poiId of sys.pois) {
 				const poi = this.memory.poi(poiId);
-				if (poi?.type !== "asteroid_belt") continue;
+				if (!poi || (poi.type !== "asteroid_belt" && poiId !== met?.poiId))
+					continue;
 				if (now - (this.checkedAt.get(poiId) ?? 0) < config.huntRecheckMs)
 					continue;
 				const seen = this.creaturesSeen.has(poiId) ? -1 : 0;
@@ -658,6 +687,9 @@ export class CombatBot {
 		const poiId = this.account.location?.poi_id;
 		const nearby = (await this.s.get_nearby()).structuredContent;
 		if (!nearby) return false;
+		const systemId = this.here;
+		if (nearby.pirates.length && systemId)
+			this.memory.world.recordPirates({ systemId, poiId, at: Date.now() });
 		const quarry = this.chooseQuarry(nearby, objectives);
 		const species = objectives
 			.filter((o) => CREATURE_OBJECTIVE.test(o.type))

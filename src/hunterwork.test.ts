@@ -96,3 +96,42 @@ test("fights when caught in a battle on a mission", async () => {
 	await s.work.defend();
 	expect(s.did).toEqual(["defend"]);
 });
+
+test("with no pirates in reach it runs missions, and hunts once some are met", async () => {
+	const did: string[] = [];
+	const clock = { now: 0 };
+	let pirates = false;
+	const work = new HunterWork(
+		{
+			step: async () => {
+				did.push("hunt");
+			},
+			defend: async () => {},
+			dropIdleHunts: async () => {
+				did.push("drop");
+			},
+		},
+		{
+			flying: false,
+			takeJobs: () => true,
+			step: async () => {
+				did.push("mission");
+			},
+		},
+		() => 0,
+		undefined,
+		() => clock.now,
+		undefined,
+		undefined,
+		() => pirates,
+	);
+	await work.step();
+	clock.now += config.huntProspectMs;
+	await work.step();
+	expect(did).toEqual(["drop", "mission", "mission"]);
+	expect(work.onMissions).toBe(true);
+	pirates = true;
+	clock.now += config.huntProspectMs;
+	await work.step();
+	expect(did.at(-1)).toBe("hunt");
+});

@@ -22,7 +22,8 @@ interface Missions {
  * A hunter's work: it hunts, and every `huntTrialMs` looks at what that
  * earned. Below `huntMinIncome` it runs missions for `huntMissionsMs`, which
  * also pays for better weapons, then finishes the ones it flies for and
- * hunts again.
+ * hunts again. With no pirates to hunt it stays on missions, looking again
+ * every `huntProspectMs`.
  */
 export class HunterWork {
 	/** Until when it takes missions; undefined while hunting. */
@@ -49,6 +50,8 @@ export class HunterWork {
 		}>,
 		/** The hull it flies: a new one gets a hunting trial of its own. */
 		private readonly ship: () => string | undefined = () => undefined,
+		/** Were pirates met within its reach lately? */
+		private readonly prospects: () => boolean = () => true,
 	) {
 		const old = kept?.get();
 		const until = old?.missionsUntil;
@@ -91,7 +94,18 @@ export class HunterWork {
 	}
 
 	async step(): Promise<void> {
-		if (
+		if (!this.prospects()) {
+			if (this.missionsUntil === undefined) {
+				log.info(
+					"no pirates met within reach lately; running missions until some are",
+				);
+				this.since = undefined;
+				this.earned = 0;
+				this.setUntil(this.now() + config.huntProspectMs);
+				await this.hunter.dropIdleHunts();
+			} else if (this.now() >= this.missionsUntil)
+				this.setUntil(this.now() + config.huntProspectMs);
+		} else if (
 			this.missionsUntil !== undefined &&
 			(this.now() >= this.missionsUntil || this.newHull(this.missionsShip)) &&
 			!this.missions.flying

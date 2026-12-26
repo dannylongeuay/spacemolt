@@ -171,6 +171,8 @@ async function openSeat(
 	 */
 	const sideMissions =
 		role instanceof MissionBot ? undefined : new MissionBot(pilot, "missions");
+	if (sideMissions && profile.role === "hunter")
+		sideMissions.tripMinProfit = config.hunterTripMinProfit;
 	const trader = new Trader(pilot, {
 		range: () =>
 			role instanceof MissionBot
@@ -217,6 +219,7 @@ async function openSeat(
 					Date.now,
 					memory.kept("mode.hunter"),
 					() => account.ship?.class_id,
+					() => role.piratesInReach(),
 				)
 			: undefined;
 	const trading = () =>
@@ -316,6 +319,7 @@ async function openSeat(
 					account,
 					(entries) => memory.enqueue((st) => st.saveActions(entries)),
 					lastActionId,
+					(seen) => world.recordPirates(seen),
 				);
 	const p = new Player(
 		account,

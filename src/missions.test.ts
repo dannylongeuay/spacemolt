@@ -3,11 +3,12 @@ import type { Account } from "@spacemolt/lib";
 import { MinerBot } from "./bot.ts";
 import type { Active, Offer } from "./desk.ts";
 import { Memory, World } from "./memory.ts";
+import { CombatBot } from "./combat.ts";
 import { MissionBot } from "./missions.ts";
 import { goToPoi, UnreachableError } from "./nav.ts";
 import { Pilot } from "./pilot.ts";
 import type { Profile } from "./players.ts";
-import type { Catalog } from "./trade.ts";
+import { type Catalog, sellCargo } from "./trade.ts";
 import { Trader } from "./trader.ts";
 
 /**
@@ -329,6 +330,14 @@ describe("mission loop", () => {
 		expect(w.visits).toEqual(["b"]);
 	});
 
+	test("a board with a job another player is flying to is left alone", async () => {
+		const w = fakeWorld();
+		w.world.recordBoard("base_b", [offer()]);
+		w.world.claimBoard("base_b", "Dean", 1);
+		await w.bot.tryStep();
+		expect(w.visits).toEqual([]);
+	});
+
 	test("looks for a trade run after a few empty boards", async () => {
 		const w = fakeWorld();
 		const asked: (boolean | undefined)[] = [];
@@ -551,6 +560,78 @@ describe("trader", () => {
 		w.memory.recordMarket("base_b", [quote("gadget", 0, 12)]);
 		const trader = new Trader(w.pilot, { range: () => 2, budget: () => 400 });
 		expect(await trader.find()).toBeUndefined();
+	});
+
+	test("a thin margin gets a small load, a wide one the full budget", async () => {
+		const plan = async (bid: number) => {
+			const w = fakeWorld();
+			w.memory.recordMarket("base_a", [quote("alloy", 200, 0)]);
+			w.memory.recordMarket("base_b", [quote("alloy", 0, bid)]);
+			return new Trader(w.pilot, {
+				range: () => 2,
+				budget: () => 10_000,
+			}).find();
+		};
+		// 10%: a fifth of the budget, 10 units, not worth flying.
+		expect(await plan(220)).toBeUndefined();
+		// 25%: half of it.
+		expect((await plan(250))?.qty).toBe(25);
+		expect((await plan(300))?.qty).toBe(50);
+	});
+
+	test("lists leftovers at what other stations ask, and marks dear orders down", async () => {
+		const w = fakeWorld();
+		for (const [base, ask] of [
+			["x", 470],
+			["y", 500],
+			["z", 1900],
+		] as const)
+			w.memory.recordMarket(`base_${base}`, [quote("grid", ask, 0)]);
+		const account = w.pilot.account as unknown as {
+			cargo: { item_id: string; quantity: number }[];
+		};
+		account.cargo = [{ item_id: "grid", quantity: 8 }];
+		w.handlers.view_market = () => ({
+			structuredContent: {
+				items: [
+					{ item_id: "grid", best_buy: 0, best_sell: 1900, sell_quantity: 9 },
+				],
+			},
+		});
+		const orders: unknown[] = [];
+		w.handlers.view_orders = (args) => ({
+			structuredContent: {
+				orders: (args as { item_id?: string }).item_id
+					? []
+					: [
+							{
+								order_id: "o1",
+								item_id: "grid",
+								remaining: 8,
+								price_each: 1899,
+							},
+							{
+								order_id: "o2",
+								item_id: "ore",
+								remaining: 8,
+								price_each: 1899,
+							},
+						],
+			},
+		});
+		w.handlers.modify_order = (args) => {
+			orders.push(args);
+			return {};
+		};
+		w.handlers.create_sell_order = (args) => {
+			orders.push(args);
+			return {};
+		};
+		await sellCargo(w.pilot.account, w.memory, w.pilot.catalog, new Set());
+		expect(orders).toEqual([
+			{ order_id: "o1", price_each: 500 },
+			{ item_id: "grid", quantity: 8, price_each: 500 },
+		]);
 	});
 
 	test("a bid it has just filled is not planned for again", async () => {
@@ -1027,6 +1108,29 @@ describe("a good board beyond its range", () => {
 		}
 	});
 
+	test("not while another player is still on its way there", async () => {
+		const w = far();
+		w.world.claimBoard("base_c9", "Dean", 10);
+		// 10 jumps take longer than boardClaimMs.
+		const now = Date.now;
+		Date.now = () => now() + 10 * 60_000;
+		try {
+			expect(w.world.boardClaimed("base_c9", "Solo")).toBe(true);
+			expect(w.world.boardClaimed("base_c9", "Dean")).toBe(false);
+			// A later claim doesn't take it over.
+			w.world.claimBoard("base_c9", "Solo");
+			expect(w.world.boardClaimed("base_c9", "Solo")).toBe(true);
+		} finally {
+			Date.now = now;
+		}
+		await w.bot.tryStep();
+		expect(w.visits).not.toContain("c9");
+		w.world.releaseBoard("base_c9", "Dean");
+		const again = far();
+		await again.bot.tryStep();
+		expect(again.visits).toContain("c9");
+	});
+
 	test("not again soon after finding nothing there", async () => {
 		const w = far();
 		const bot = w.bot as unknown as {
@@ -1226,5 +1330,62 @@ describe("navigation", () => {
 		};
 		await goToPoi(w.pilot.account, w.memory, "st_a");
 		expect(refreshed).toBe(1);
+	});
+});
+
+describe("hunter", () => {
+	const ground = (w: ReturnType<typeof fakeWorld>) => {
+		const bot = new CombatBot(w.pilot);
+		const next = bot as unknown as {
+			nextGround: (p: boolean) => { poi?: { id: string } } | undefined;
+			rejectReason: (o: unknown) => string | undefined;
+		};
+		const bounty = {
+			mission_id: "p1",
+			title: "Pirate Bounty",
+			type: "combat",
+			rewards: { credits: 6000 },
+			objectives: [{ type: "kill_pirate", pirate_tier: "tier_1" }],
+		};
+		return { bot, next, bounty };
+	};
+
+	test("no pirates met: passes on pirate bounties", () => {
+		const w = fakeWorld();
+		w.world.recordPirates({ systemId: "far_away", at: Date.now() });
+		w.world.recordPirates({ systemId: "b", at: Date.now() - 72 * 3_600_000 });
+		const { bot, next, bounty } = ground(w);
+		expect(bot.piratesInReach()).toBe(false);
+		expect(next.rejectReason(bounty)).toBe("no pirates met in reach");
+	});
+
+	test("goes first to where a player met pirates", () => {
+		const w = fakeWorld();
+		const belt = (s: string) => ({
+			id: `belt_${s}`,
+			systemId: s,
+			type: "asteroid_belt",
+			name: `Belt ${s}`,
+		});
+		for (const [id, other] of [
+			["a", "b"],
+			["b", "a"],
+		] as const)
+			w.world.recordSystem(
+				{
+					id,
+					connections: [other],
+					pois: [`belt_${id}`],
+					chartedAt: 1,
+					empire: "solarian",
+				},
+				[belt(id)],
+			);
+		const { bot, next, bounty } = ground(w);
+		expect(next.nextGround(true)?.poi?.id).toBe("belt_a");
+		w.world.recordPirates({ systemId: "b", at: Date.now() });
+		expect(bot.piratesInReach()).toBe(true);
+		expect(next.rejectReason(bounty)).toBeUndefined();
+		expect(next.nextGround(true)?.poi?.id).toBe("belt_b");
 	});
 });

@@ -63,6 +63,12 @@ export class Trader {
 		this.catalog = pilot.catalog;
 	}
 
+	/** What it may spend on a load bought at `ask` for a bid: less at a thin margin. */
+	private spend(budget: number, ask: number, bid: number): number {
+		const margin = Math.max(0, bid / ask - 1);
+		return budget * Math.min(1, margin / config.tradeFullMargin);
+	}
+
 	private isContraband(itemId: string): boolean {
 		const item = this.catalog.item(itemId);
 		return !!item && "category" in item && item.category === "contraband";
@@ -224,7 +230,7 @@ export class Trader {
 						qA.askQty,
 						qB.bidQty,
 						room(qA.itemId),
-						Math.floor(budget / qA.ask),
+						Math.floor(this.spend(budget, qA.ask, qB.bid) / qA.ask),
 					);
 					if (qty <= 0) continue;
 					consider(
@@ -336,7 +342,9 @@ export class Trader {
 				room,
 				there ? there.bidQty : p.qty,
 				q?.askQty ?? 0,
-				q && q.ask > 0 ? Math.floor(this.opts.budget() / q.ask) : 0,
+				q && q.ask > 0
+					? Math.floor(this.spend(this.opts.budget(), q.ask, p.sellAt) / q.ask)
+					: 0,
 			);
 			if (
 				!q ||

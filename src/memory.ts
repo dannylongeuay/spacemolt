@@ -60,6 +60,14 @@ export interface Quote {
 	bidQty: number;
 }
 
+/** Where a player last met pirates. */
+export interface PirateSighting {
+	systemId: string;
+	/** The POI, if known. */
+	poiId?: string;
+	at: number;
+}
+
 /** Key for a set of filtered resources: sorted ids joined by ",". */
 export const filterKey = (filters: Iterable<string>): string =>
 	[...filters].sort().join(",");
@@ -122,8 +130,13 @@ export class World {
 	private readonly boards = new Map<string, { at: number; offers: Offer[] }>();
 	private readonly charges = new Map<string, number>();
 	private readonly jobs = new Map<string, number>();
-	/** Who last set out to read a board, by base id. */
-	private readonly boardClaims = new Map<string, { by: string; at: number }>();
+	/** Who last set out to read a board, and until when it counts, by base id. */
+	private readonly boardClaims = new Map<
+		string,
+		{ by: string; until: number }
+	>();
+	/** Latest pirates met, by system id (kept in the players' action logs). */
+	private readonly pirates = new Map<string, PirateSighting>();
 	private readonly queue = new WriteQueue<WorldPersistence>();
 
 	/** Persist every change to `store` from now on. */
@@ -145,6 +158,19 @@ export class World {
 			});
 		for (const f of world.fuelPrices ?? [])
 			this.fuelPrices.set(f.baseId, f.perUnit);
+		for (const p of world.pirates ?? []) this.recordPirates(p);
+	}
+
+	/** A player met pirates. */
+	recordPirates(seen: PirateSighting): void {
+		const old = this.pirates.get(seen.systemId);
+		if (!old || old.at <= seen.at) this.pirates.set(seen.systemId, seen);
+	}
+
+	/** Pirates met in a system within `config.pirateSeenMs`, if any. */
+	piratesIn(systemId: string): PirateSighting | undefined {
+		const p = this.pirates.get(systemId);
+		return p && Date.now() - p.at <= config.pirateSeenMs ? p : undefined;
 	}
 
 	flush(): Promise<void> {
@@ -316,14 +342,40 @@ export class World {
 	}
 
 	/** A player sets out to read a board: the others look elsewhere first. */
-	claimBoard(baseId: string, by: string): void {
-		this.boardClaims.set(baseId, { by, at: Date.now() });
+	claimBoard(baseId: string, by: string, jumps = 0): void {
+		// Whoever set out first keeps it.
+		if (this.boardClaimed(baseId, by)) return;
+		const ms = config.boardClaimMs + jumps * config.boardClaimJumpMs;
+		this.boardClaims.set(baseId, { by, until: Date.now() + ms });
 	}
 
-	/** Did a player other than `me` set out for this board within `ms`? */
-	boardClaimed(baseId: string, me: string, ms: number): boolean {
+	/** Is a player other than `me` on its way to this board? */
+	boardClaimed(baseId: string, me: string): boolean {
 		const c = this.boardClaims.get(baseId);
-		return !!c && c.by !== me && Date.now() - c.at <= ms;
+		return !!c && c.by !== me && Date.now() <= c.until;
+	}
+
+	/** `by` has read the board it set out for: what is left is anyone's. */
+	releaseBoard(baseId: string, by: string): void {
+		if (this.boardClaims.get(baseId)?.by === by)
+			this.boardClaims.delete(baseId);
+	}
+
+	/**
+	 * The usual ask for an item elsewhere: the median over the other stations
+	 * whose markets were read lately, or undefined with too few of them.
+	 */
+	fairAsk(itemId: string, exceptBase?: string): number | undefined {
+		const asks: number[] = [];
+		for (const [baseId, m] of this.markets) {
+			if (baseId === exceptBase) continue;
+			if (Date.now() - m.at > config.fairAskMaxAgeMs) continue;
+			const ask = m.items.get(itemId)?.ask ?? 0;
+			if (ask > 0) asks.push(ask);
+		}
+		if (asks.length < config.fairAskStations) return undefined;
+		asks.sort((a, b) => a - b);
+		return asks[Math.floor((asks.length - 1) / 2)];
 	}
 
 	/** When a station's market was last read (0 if never). */

@@ -311,4 +311,38 @@ describe("Ledger", () => {
 		expect(saved).toEqual([1, 2, 3, 4, 5]);
 		expect(asked[1]).toMatchObject({ since_id: 3 });
 	});
+
+	test("tells where pirates attacked: the system last jumped to", async () => {
+		const jump = (id: number, to: string) => ({
+			...entry(id, "navigation.jumped"),
+			data: { to_system: to, arrival_poi: `${to}_i` },
+		});
+		const account = {
+			commands: {
+				spacemolt_social: {
+					get_action_log: async () => ({
+						structuredContent: {
+							entries: [
+								jump(4, "c"),
+								entry(3, "combat.pirate_attacking"),
+								jump(2, "b"),
+								jump(1, "a"),
+							],
+							has_more: false,
+						},
+					}),
+				},
+			},
+		} as unknown as Account;
+		const seen: unknown[] = [];
+		await new Ledger(
+			account,
+			() => {},
+			0,
+			(p) => seen.push(p),
+		).sync();
+		expect(seen).toEqual([
+			{ systemId: "b", poiId: "b_i", at: Date.parse("2026-12-21T16:00:00Z") },
+		]);
+	});
 });

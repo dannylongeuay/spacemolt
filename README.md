@@ -175,7 +175,12 @@ booster and repair kits, then:
 When `huntTrialMs` (1h) of hunting earned under `huntMinIncome` (1,000cr/h),
 it drops the hunts and bounties that got nowhere and runs missions within
 `missionJumps` for `huntMissionsMs` (6h), then hunts again
-(`src/hunterwork.ts`). Those missions buy no cargo modules or hulls: its
+(`src/hunterwork.ts`). Only pirates pay, so it hunts (and takes pirate
+bounties) only while some player met pirates within its full reach in the last
+`pirateSeenMs` (48h), and goes there first; sightings come from every player's
+action log. Otherwise it stays on missions, looking again every
+`huntProspectMs` (30 min), and flies to far boards for
+`hunterTripMinProfit` (2,000cr) instead of `boardTripMinProfit`. Those missions buy no cargo modules or hulls: its
 money goes into its combat fit when it is back at hunting. A new hull ends
 the missions and starts the hour over: what the old one earned says nothing
 about it. Attacked
@@ -247,8 +252,10 @@ left in the system or at home, it docks at the nearest known one.
 
 Players share the boards they read: one that another player read within
 `sharedBoardMs` (20 min) is judged without going there, and counts as read
-when it has nothing for this player. A board with a likely job comes first, one another
-player is already flying to comes later. After `tradeDryBoards` (2) empty
+when it has nothing for this player. A board with a likely job comes first; if
+another player is on its way there, it is left to that player, and an unread
+one comes later. A player's claim lasts `boardClaimMs` plus `boardClaimJumpMs`
+per jump, or until it has read the board. After `tradeDryBoards` (2) empty
 boards it takes a trade run if one is worth it.
 After a dry tour (below), or with no board left to read, it also looks beyond
 its range: it flies up to `boardTripJumps` (30) to a board another player read
@@ -329,6 +336,11 @@ best run short of the threshold).
 The bid is read again just before buying. If it is gone on arrival, the goods
 go to another bid in range (twice at most) or are listed: for `costFloorMs`
 (3 days) they aren't sold under `costFloorShare` (90%) of what they cost.
+A margin under `tradeFullMargin` (50%) gets only its share of the budget (at
+10%, a fifth), so a vanished bid can't tie up much. Goods are listed at no more
+than the median ask of other stations (`fairAsk`), and every `ordersTidyMs`
+orders where a player docks that ask over `overpricedBy` times that are marked
+down.
 
 Mission runners also **survey** markets ahead of need: every
 `tradeSurveyMs` (10 min) they read up to `tradeSurveyReads` (4) markets in

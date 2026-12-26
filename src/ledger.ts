@@ -1,6 +1,7 @@
 import type { Account } from "@spacemolt/lib";
 import { config } from "./config.ts";
 import { errMsg, log } from "./log.ts";
+import type { PirateSighting } from "./memory.ts";
 
 /** One entry of the game's action log (see `get_action_log`). */
 export interface ActionEntry {
@@ -30,12 +31,29 @@ const ROUTINE = new Set(["ship.refuel", "credits.service_fee"]);
  * the newest `ledgerBackfillPages` pages; later ones fetch what is new.
  */
 export class Ledger {
+	/** The last jump in the log: where what follows happened. */
+	private jumped?: { systemId: string; poiId?: string };
+
 	constructor(
 		private readonly account: Account,
 		private readonly save: (entries: ActionEntry[]) => void,
 		/** Highest id stored already (0: none). */
 		private lastId: number,
+		/** Told where pirates attacked this player. */
+		private readonly onPirates?: (seen: PirateSighting) => void,
 	) {}
+
+	private notePirates(e: ActionEntry): void {
+		const to = e.data?.to_system;
+		if (e.eventType === "navigation.jumped" && typeof to === "string") {
+			const poi = e.data?.arrival_poi;
+			this.jumped = {
+				systemId: to,
+				poiId: typeof poi === "string" ? poi : undefined,
+			};
+		} else if (e.eventType === "combat.pirate_attacking" && this.jumped)
+			this.onPirates?.({ ...this.jumped, at: Date.parse(e.createdAt) });
+	}
 
 	private async page(params: { since_id?: number; page?: number }): Promise<
 		| {
@@ -97,6 +115,7 @@ export class Ledger {
 		this.lastId = fresh[fresh.length - 1]?.id ?? this.lastId;
 		this.save(fresh);
 		log.info(`action log: ${fresh.length} new entries (${tally(fresh)})`);
+		for (const e of fresh) this.notePirates(e);
 		for (const e of fresh)
 			if (!ROUTINE.has(e.eventType) && NOTABLE.test(e.eventType))
 				log.info(`action log: ${e.createdAt} ${e.eventType}: ${e.summary}`);

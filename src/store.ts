@@ -1,7 +1,13 @@
 import { SQL } from "bun";
 import type { ActionEntry } from "./ledger.ts";
 import { log } from "./log.ts";
-import type { Deposit, PoiInfo, Quote, SystemInfo } from "./memory.ts";
+import type {
+	Deposit,
+	PirateSighting,
+	PoiInfo,
+	Quote,
+	SystemInfo,
+} from "./memory.ts";
 import { migrate } from "./migrations.ts";
 import type { StatsSample } from "./stats.ts";
 
@@ -13,6 +19,8 @@ export interface WorldSnapshot {
 	empires: Record<string, string>;
 	markets: { baseId: string; at: number; quotes: Quote[] }[];
 	fuelPrices: { baseId: string; perUnit: number }[];
+	/** Where players last met pirates (from their action logs). */
+	pirates?: PirateSighting[];
 }
 
 /** One finished mining run, for history. */
@@ -91,7 +99,7 @@ export class Store implements WorldPersistence {
 	}
 
 	async loadWorld(): Promise<WorldSnapshot> {
-		const [systems, pois, yields, prices, empires, markets, fuel] =
+		const [systems, pois, yields, prices, empires, markets, fuel, pirates] =
 			await Promise.all([
 				this.sql`SELECT id, empire, connections, pois, charted_at FROM systems`,
 				this
@@ -101,6 +109,21 @@ export class Store implements WorldPersistence {
 				this.sql`SELECT system_id, empire FROM empires`,
 				this.sql`SELECT base_id, read_at, quotes FROM station_markets`,
 				this.sql`SELECT base_id, per_unit FROM fuel_prices`,
+				// The entry names no system: it is where the player last jumped to.
+				this.sql`
+					SELECT j.data->>'to_system' AS system_id,
+						j.data->>'arrival_poi' AS poi_id, a.created_at
+					FROM player_actions a
+					CROSS JOIN LATERAL (
+						SELECT data FROM player_actions b
+						WHERE b.player = a.player AND b.event_type = 'navigation.jumped'
+							AND b.created_at <= a.created_at
+						ORDER BY b.created_at DESC, b.id DESC LIMIT 1
+					) j
+					WHERE a.event_type = 'combat.pirate_attacking'
+						AND a.created_at > now() - interval '7 days'
+						AND j.data->>'to_system' IS NOT NULL
+					ORDER BY a.created_at`,
 			]);
 
 		const byPoi = new Map<string, Record<string, Record<string, number>>>();
@@ -148,6 +171,11 @@ export class Store implements WorldPersistence {
 			fuelPrices: fuel.map((f: Record<string, unknown>) => ({
 				baseId: f.base_id as string,
 				perUnit: f.per_unit as number,
+			})),
+			pirates: pirates.map((p: Record<string, unknown>) => ({
+				systemId: p.system_id as string,
+				poiId: (p.poi_id as string | null) ?? undefined,
+				at: ms(p.created_at as Date) ?? 0,
 			})),
 		};
 	}

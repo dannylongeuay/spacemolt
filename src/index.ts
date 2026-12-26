@@ -9,7 +9,7 @@ import { MissionBot } from "./missions.ts";
 import { Pilot } from "./pilot.ts";
 import { Player } from "./player.ts";
 import { bootstrapGoal, players } from "./players.ts";
-import { HunterWork } from "./hunterwork.ts";
+import { HunterWork, TradingMissions } from "./hunterwork.ts";
 import { Ledger } from "./ledger.ts";
 import { Store } from "./store.ts";
 import { Trader } from "./trader.ts";
@@ -181,7 +181,8 @@ async function openSeat(
 					? sideMissions.workRange
 					: profile.maxJumps,
 		budget: () =>
-			role instanceof MissionBot
+			// A miner only hauls what it stored.
+			role instanceof MissionBot || hunterWork?.onMissions
 				? Math.min(credits() - floor, credits() * config.tradeBudgetShare)
 				: 0,
 	});
@@ -213,7 +214,7 @@ async function openSeat(
 		sideMissions && role instanceof CombatBot
 			? new HunterWork(
 					role,
-					sideMissions,
+					new TradingMissions(sideMissions, trader),
 					credits,
 					survey,
 					Date.now,

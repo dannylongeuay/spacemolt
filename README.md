@@ -352,6 +352,8 @@ right after a restart.
   `tradeBudgetShare` (25%) of their credits on a load and never going below
   the line that would send them back to bootstrapping. A run under way is
   finished even past the fallback window.
+- **Hunters** do the same while on missions, and finish a run before they
+  hunt again.
 - **Miners** haul only stored ore (no buying): with an empty hold, every
   `haulCheckMs` (30 min) they look for a station in range that now bids for
   what they stored.

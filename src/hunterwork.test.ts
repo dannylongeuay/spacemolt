@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { config } from "./config.ts";
-import { HunterWork } from "./hunterwork.ts";
+import { HunterWork, TradingMissions } from "./hunterwork.ts";
 
 function setup(pay: number) {
 	const did: string[] = [];
@@ -134,4 +134,55 @@ test("with no pirates in reach it runs missions, and hunts once some are met", a
 	clock.now += config.huntProspectMs;
 	await work.step();
 	expect(did.at(-1)).toBe("hunt");
+});
+
+test("on missions it trades when there are none, and ends a run before hunting", async () => {
+	const did: string[] = [];
+	const clock = { now: 0 };
+	let pirates = false;
+	const missions = {
+		flying: false,
+		takeJobs: () => true,
+		fallback: undefined as (() => Promise<boolean>) | undefined,
+		step: async () => {
+			did.push("mission");
+			await missions.fallback?.();
+		},
+	};
+	const trader = {
+		plan: undefined as string | undefined,
+		ready: async () => {
+			trader.plan = "run";
+			return true;
+		},
+		step: async () => {
+			did.push("trade");
+			if (did.length > 2) trader.plan = undefined;
+		},
+	};
+	const work = new HunterWork(
+		{
+			step: async () => {
+				did.push("hunt");
+			},
+			defend: async () => {},
+			dropIdleHunts: async () => {},
+		},
+		new TradingMissions(missions, trader),
+		() => 0,
+		undefined,
+		() => clock.now,
+		undefined,
+		undefined,
+		() => pirates,
+	);
+	await work.step();
+	// Missions are over, but the goods are aboard.
+	pirates = true;
+	clock.now = config.huntMissionsMs;
+	await work.step();
+	expect(missions.takeJobs()).toBe(false);
+	await work.step();
+	await work.step();
+	expect(did).toEqual(["mission", "trade", "trade", "hunt"]);
 });

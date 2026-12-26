@@ -18,6 +18,46 @@ interface Missions {
 	takeJobs: () => boolean;
 }
 
+interface Runs {
+	/** The trade run under way. */
+	readonly plan?: unknown;
+	/** Have a run, finding one if needed? */
+	ready(): Promise<boolean>;
+	step(): Promise<unknown>;
+}
+
+/**
+ * Missions that trade while there are none to run. A run under way counts as
+ * flying and comes first: its goods are aboard.
+ */
+export class TradingMissions implements Missions {
+	constructor(
+		private readonly missions: Missions & {
+			fallback?: (tradeOnly?: boolean) => Promise<boolean>;
+		},
+		private readonly trader: Runs,
+	) {
+		missions.fallback = () => trader.ready();
+	}
+
+	get flying(): boolean {
+		return !!this.trader.plan || this.missions.flying;
+	}
+
+	get takeJobs(): () => boolean {
+		return this.missions.takeJobs;
+	}
+
+	set takeJobs(take: () => boolean) {
+		this.missions.takeJobs = take;
+	}
+
+	async step(): Promise<void> {
+		if (this.trader.plan) await this.trader.step();
+		else await this.missions.step();
+	}
+}
+
 /**
  * A hunter's work: it hunts, and every `huntTrialMs` looks at what that
  * earned. Below `huntMinIncome` it runs missions for `huntMissionsMs`, which

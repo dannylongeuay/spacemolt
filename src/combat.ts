@@ -97,6 +97,8 @@ export class CombatBot {
 	/** Species that outran it, until when they are left alone. */
 	private readonly elusive = new Map<string, number>();
 	private homeSet = false;
+	/** Looking for pirates only: no jobs taken, wildlife left alone. */
+	private scouting = false;
 	/** Weapon and defense upgrades. */
 	private readonly armory: Armory;
 	/** Combat hull commissions and swaps. */
@@ -331,7 +333,7 @@ export class CombatBot {
 			missions = await this.desk.missions();
 		if (await this.desk.freeMiningSlots(missions, "hunts"))
 			missions = await this.desk.missions();
-		await this.fillSlots(missions);
+		if (!this.scouting) await this.fillSlots(missions);
 		await this.refit();
 		await this.buyKits();
 	}
@@ -427,6 +429,7 @@ export class CombatBot {
 		if (active.some((m) => (m.objectives ?? []).every((o) => o.completed)))
 			return true;
 		// Free slots and no work: go read a board.
+		if (this.scouting) return false;
 		return !this.openObjectives(active).length && this.boardStale();
 	}
 
@@ -496,8 +499,9 @@ export class CombatBot {
 	 * checked lately. With a pirate bounty open, belts in lawless systems
 	 * (where pirates roam) come first; otherwise policed ones, preferring
 	 * belts where hunted species were seen. Where a player met pirates lately
-	 * comes before all else, as far as full reach. An uncharted system in range is
-	 * returned as a system to chart.
+	 * comes before all else, as far as full reach; when scouting, older
+	 * sightings come next and no place is looked at twice. An uncharted system
+	 * in range is returned as a system to chart.
 	 */
 	private nextGround(
 		wantPirates: boolean,
@@ -508,13 +512,13 @@ export class CombatBot {
 			this.profile.maxJumps + this.reach.jumps,
 		);
 		let best: { poi?: PoiInfo; systemId: string; score: number } | undefined;
+		const recheckMs = this.scouting ? config.huntScoutMs : config.huntRecheckMs;
+		const sighting = (id: string) =>
+			this.memory.world.piratesIn(id, this.scouting ? Infinity : undefined);
 		if (wantPirates)
-			for (const [id, n] of this.widest())
-				if (this.memory.world.piratesIn(id)) range.set(id, n);
+			for (const [id, n] of this.widest()) if (sighting(id)) range.set(id, n);
 		for (const [systemId, jumps] of range) {
-			const met = wantPirates
-				? this.memory.world.piratesIn(systemId)
-				: undefined;
+			const met = wantPirates ? sighting(systemId) : undefined;
 			const sys = this.memory.system(systemId);
 			const lawless = this.lawless(systemId);
 			// Lawless space only when pirates are wanted.
@@ -536,8 +540,7 @@ export class CombatBot {
 				const poi = this.memory.poi(poiId);
 				if (!poi || (poi.type !== "asteroid_belt" && poiId !== met?.poiId))
 					continue;
-				if (now - (this.checkedAt.get(poiId) ?? 0) < config.huntRecheckMs)
-					continue;
+				if (now - (this.checkedAt.get(poiId) ?? 0) < recheckMs) continue;
 				const seen = this.creaturesSeen.has(poiId) ? -1 : 0;
 				const score = jumps + bias + seen;
 				if (!best || score < best.score) best = { poi, systemId, score };
@@ -600,6 +603,8 @@ export class CombatBot {
 				name: `${pirate.p.name} (${pirate.p.tier})`,
 				pirate: pirate.p,
 			};
+
+		if (this.scouting) return undefined;
 
 		// Wildlife: wild, unrestricted, not already fighting, and not too big.
 		let creature: { c: Creature; score: number } | undefined;
@@ -959,6 +964,16 @@ export class CombatBot {
 		}
 	}
 
+	/** One step of looking for pirates, wherever they may be. */
+	async scout(): Promise<void> {
+		this.scouting = true;
+		try {
+			await this.step();
+		} finally {
+			this.scouting = false;
+		}
+	}
+
 	async step(): Promise<void> {
 		// Restarted mid-battle: finish it first.
 		if (await this.battleStatus()) {
@@ -990,7 +1005,8 @@ export class CombatBot {
 		}
 
 		const objectives = this.openObjectives(active);
-		const wantPirates = objectives.some((o) => PIRATE_OBJECTIVE.test(o.type));
+		const wantPirates =
+			this.scouting || objectives.some((o) => PIRATE_OBJECTIVE.test(o.type));
 		// At a belt already: look before moving on.
 		const poi = loc?.poi_id ? this.memory.poi(loc.poi_id) : undefined;
 		if (
@@ -1027,7 +1043,14 @@ export class CombatBot {
 		log.info(
 			`hunting at ${ground.poi.name} (${ground.systemId}${this.lawless(ground.systemId) ? ", lawless" : ""})`,
 		);
-		await goToPoi(this.account, this.memory, ground.poi.id);
+		try {
+			await goToPoi(this.account, this.memory, ground.poi.id);
+		} catch (err) {
+			if (!(err instanceof UnreachableError)) throw err;
+			log.info(err.message);
+			this.checkedAt.set(ground.poi.id, Date.now());
+			return;
+		}
 		await this.huntHere(objectives);
 	}
 }

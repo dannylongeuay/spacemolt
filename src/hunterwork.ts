@@ -4,6 +4,8 @@ import type { Kept } from "./memory.ts";
 
 interface Hunter {
 	step(): Promise<void>;
+	/** Look for pirates, taking no jobs and leaving wildlife alone. */
+	scout(): Promise<void>;
 	/** Fight a battle it got caught in. */
 	defend(): Promise<void>;
 	/** Abandon hunts and bounties without progress, to free their slots. */
@@ -63,7 +65,8 @@ export class TradingMissions implements Missions {
  * earned. Below `huntMinIncome` it runs missions for `huntMissionsMs`, which
  * also pays for better weapons, then finishes the ones it flies for and
  * hunts again. With no pirates to hunt it stays on missions, looking again
- * every `huntProspectMs`.
+ * every `huntProspectMs`, and every `huntScoutEveryMs` goes out to find some
+ * for `huntScoutMs`.
  */
 export class HunterWork {
 	/** Until when it takes missions; undefined while hunting. */
@@ -75,6 +78,9 @@ export class HunterWork {
 	private earned = 0;
 	/** The hull that trial is of. */
 	private trialShip?: string;
+	/** Out looking for pirates until then, and when it last set out. */
+	private scoutUntil?: number;
+	private scoutedAt: number;
 
 	constructor(
 		private readonly hunter: Hunter,
@@ -87,6 +93,7 @@ export class HunterWork {
 		private readonly kept?: Kept<{
 			missionsUntil: number | null;
 			ship?: string;
+			scoutedAt?: number;
 		}>,
 		/** The hull it flies: a new one gets a hunting trial of its own. */
 		private readonly ship: () => string | undefined = () => undefined,
@@ -94,6 +101,8 @@ export class HunterWork {
 		private readonly prospects: () => boolean = () => true,
 	) {
 		const old = kept?.get();
+		// Kept from before it scouted: that is overdue.
+		this.scoutedAt = old ? (old.scoutedAt ?? 0) : this.now();
 		const until = old?.missionsUntil;
 		if (typeof until === "number" && until > this.now()) {
 			// Kept from before hulls were noted: any hull counts as a new one.
@@ -103,7 +112,8 @@ export class HunterWork {
 				`still running missions for ${((this.missionsUntil - this.now()) / 3_600_000).toFixed(1)}h, as before the restart`,
 			);
 		}
-		missions.takeJobs = () => this.now() < (this.missionsUntil ?? 0);
+		missions.takeJobs = () =>
+			this.scoutUntil === undefined && this.now() < (this.missionsUntil ?? 0);
 	}
 
 	private setUntil(until: number | undefined): void {
@@ -112,7 +122,31 @@ export class HunterWork {
 		this.kept?.set({
 			missionsUntil: until ?? null,
 			ship: this.missionsShip,
+			scoutedAt: this.scoutedAt,
 		});
+	}
+
+	/** One step of scouting, if it is under way or due. */
+	private async scout(): Promise<boolean> {
+		if (this.missionsUntil === undefined) return false;
+		const now = this.now();
+		if (this.scoutUntil === undefined) {
+			if (now - this.scoutedAt < config.huntScoutEveryMs) return false;
+			if (this.missions.flying) return false;
+			this.scoutedAt = now;
+			this.scoutUntil = now + config.huntScoutMs;
+			this.setUntil(this.scoutUntil);
+			log.info(
+				`scouting for pirates, for up to ${config.huntScoutMs / 60_000} min`,
+			);
+		} else if (now >= this.scoutUntil) {
+			log.info("scouting found no pirates; back to missions");
+			this.scoutUntil = undefined;
+			this.setUntil(now + config.huntProspectMs);
+			return false;
+		}
+		await this.hunter.scout();
+		return true;
 	}
 
 	/** Flying another hull than `was`, as far as both are known. */
@@ -122,10 +156,11 @@ export class HunterWork {
 	}
 
 	get onMissions(): boolean {
-		return this.missionsUntil !== undefined;
+		return this.missionsUntil !== undefined && this.scoutUntil === undefined;
 	}
 
 	label(): string {
+		if (this.scoutUntil !== undefined) return "scouting";
 		return this.onMissions ? "fallback missions" : "hunter";
 	}
 
@@ -135,6 +170,7 @@ export class HunterWork {
 
 	async step(): Promise<void> {
 		if (!this.prospects()) {
+			if (await this.scout()) return;
 			if (this.missionsUntil === undefined) {
 				log.info(
 					"no pirates met within reach lately; running missions until some are",
@@ -145,6 +181,11 @@ export class HunterWork {
 				await this.hunter.dropIdleHunts();
 			} else if (this.now() >= this.missionsUntil)
 				this.setUntil(this.now() + config.huntProspectMs);
+		} else if (this.scoutUntil !== undefined) {
+			log.info("met pirates while scouting; hunting again");
+			this.scoutUntil = undefined;
+			this.since = undefined;
+			this.setUntil(undefined);
 		} else if (
 			this.missionsUntil !== undefined &&
 			(this.now() >= this.missionsUntil || this.newHull(this.missionsShip)) &&

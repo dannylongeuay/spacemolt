@@ -161,6 +161,13 @@ export const config = {
 	 * board there end the wait.
 	 */
 	restMs: 40 * 60 * 1000,
+	/**
+	 * A hunter on missions rests twice as long each time it earned less than
+	 * `restMinProfit` since the last rest, up to this. (On 2026-12-27 Cutt
+	 * toured the same six boards hourly, for 6,393cr of fuel and 5,332cr of
+	 * pay in 18 hours.)
+	 */
+	hunterRestMaxMs: 4 * 60 * 60 * 1000,
 	restTripJumps: 5,
 	restMinProfit: 1000,
 	/**
@@ -369,12 +376,22 @@ export const config = {
 	 */
 	customsFineMultiplier: 2,
 	/**
-	 * Share of smuggling runs customs catch: the likely cost of a run is this
-	 * share of its fine, and it must pay `missionMinCredits` beyond that.
-	 * (2026-12-23 to 26: about 13 of 368 runs. 3 Starshine for 600cr risked a
-	 * 13,554cr fine: some 470cr a run.)
+	 * Share of smuggling jobs customs catch, by cargo (else `default`). A
+	 * caught one costs the fine and the goods, whose value the fixer adds to
+	 * its debt; a job must pay `missionMinCredits` beyond this share of that.
+	 * (Dupe's jobs to 2026-12-27, pulled towards the 4.6% average as if by 50
+	 * more each: Hot Cell 9 of 123 lost, Gutter Flux 7 of 106, Starshine 4 of
+	 * 77, Void Dust 1 of 66, Pirate Moonshine 2 of 108. The four Starshine
+	 * seizures cost 83,000cr; all Starshine jobs together paid 62,700cr.)
 	 */
-	customsFineRisk: 0.035,
+	customsRisk: {
+		default: 0.046,
+		hot_cell: 0.065,
+		gutter_flux: 0.06,
+		starshine: 0.05,
+		void_dust: 0.028,
+		pirate_moonshine: 0.027,
+	} as Record<string, number> & { default: number },
 	/**
 	 * Smuggler: with no smuggling job to take it does ordinary deliveries and
 	 * visits as fallback work, but keeps this many mission slots free for
@@ -398,6 +415,13 @@ export const config = {
 	 */
 	pirateSeenMs: 48 * 60 * 60 * 1000,
 	huntProspectMs: 30 * 60 * 1000,
+	/**
+	 * With no pirates met lately it scouts for some this often, for at most
+	 * `huntScoutMs`: otherwise only another player running into them would
+	 * ever get it hunting again.
+	 */
+	huntScoutEveryMs: 6 * 60 * 60 * 1000,
+	huntScoutMs: 60 * 60 * 1000,
 	/** Hunter: re-check a hunting ground for quarry after this long. */
 	huntRecheckMs: 20 * 60 * 1000,
 	/** Hunter: give up charting a system after this many failed trips. */

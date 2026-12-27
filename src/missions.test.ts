@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { Account } from "@spacemolt/lib";
+import { config } from "./config.ts";
 import { MinerBot } from "./bot.ts";
 import type { Active, Offer } from "./desk.ts";
 import { Memory, World } from "./memory.ts";
@@ -1326,6 +1327,31 @@ test("a long dry tour: rests where jobs were found, then tours again", async () 
 	expect(bot.restUntil).toBeUndefined();
 });
 
+test("rests without earnings in between get longer, up to the limit", async () => {
+	const w = fakeWorld();
+	const bot = w.bot as unknown as {
+		dryBoards: number;
+		toured: number;
+		restUntil?: number;
+		maxRestMs: number;
+	};
+	const account = w.pilot.account as unknown as { credits: number };
+	const rest = async () => {
+		bot.dryBoards = 6;
+		bot.toured = 6;
+		bot.restUntil = undefined;
+		const from = Date.now();
+		await w.bot.tryStep();
+		return Math.round(((bot.restUntil ?? 0) - from) / config.restMs);
+	};
+	bot.maxRestMs = config.restMs * 3;
+	expect(await rest()).toBe(1);
+	expect(await rest()).toBe(2);
+	expect(await rest()).toBe(3);
+	account.credits += config.restMinProfit;
+	expect(await rest()).toBe(1);
+});
+
 describe("navigation", () => {
 	test("restarted mid-jump: waits to be placed, not for a station", async () => {
 		const w = fakeWorld();
@@ -1398,6 +1424,42 @@ describe("hunter", () => {
 		expect(next.rejectReason(bounty)).toBe("no pirates met in reach");
 	});
 
+	test("scouting: older sightings first, and no place twice", () => {
+		const w = fakeWorld();
+		for (const [id, other] of [
+			["a", "b"],
+			["b", "a"],
+		] as const)
+			w.world.recordSystem(
+				{
+					id,
+					connections: [other],
+					pois: [`belt_${id}`],
+					chartedAt: 1,
+					empire: "solarian",
+				},
+				[
+					{
+						id: `belt_${id}`,
+						systemId: id,
+						type: "asteroid_belt",
+						name: `Belt ${id}`,
+					},
+				],
+			);
+		w.world.recordPirates({ systemId: "b", at: Date.now() - 72 * 3_600_000 });
+		const { bot, next } = ground(w);
+		const scout = bot as unknown as {
+			scouting: boolean;
+			checkedAt: Map<string, number>;
+		};
+		expect(next.nextGround(true)?.poi?.id).toBe("belt_a");
+		scout.scouting = true;
+		expect(next.nextGround(true)?.poi?.id).toBe("belt_b");
+		scout.checkedAt.set("belt_b", Date.now() - config.huntRecheckMs);
+		expect(next.nextGround(true)?.poi?.id).toBe("belt_a");
+	});
+
 	test("goes first to where a player met pirates", () => {
 		const w = fakeWorld();
 		const belt = (s: string) => ({
@@ -1429,7 +1491,7 @@ describe("hunter", () => {
 	});
 });
 
-test("a smuggler skips jobs that pay too little for the likely fine", () => {
+test("a smuggler skips jobs that pay too little for the customs risk", () => {
 	const w = fakeWorld();
 	const bot = w.bot as unknown as {
 		smuggler: boolean;
@@ -1438,25 +1500,28 @@ test("a smuggler skips jobs that pay too little for the likely fine", () => {
 	};
 	Object.defineProperty(bot, "smuggler", { value: true });
 	bot.fixer = { debt: 0, available: 10_000 };
-	const why = (pay: number, cargo_liability: number) =>
+	const why = (pay: number, cargo_liability: number, item = "goods") =>
 		bot.kindReason({
 			mission_id: "smuggling_courier_x~1",
 			type: "smuggling",
 			title: "Courier Run",
 			rewards: { credits: pay },
 			cargo_liability,
-			provided_items: { goods: 3 },
+			provided_items: { [item]: 3 },
 			objectives: [
 				{ type: "deliver_item", system_id: "b", target_base: "base_b" },
 			],
 			expires_in_ticks: 0,
 		});
-	const no = "pays too little for the likely fine";
+	const no = "pays too little for the customs risk";
 	// Starshine; Void Dust poorly and well paid; Hot Cell.
-	expect(why(600, 6777)).toBe(no);
-	expect(why(500, 5000)).toBe(no);
-	expect(why(1280, 4800)).toBeUndefined();
-	expect(why(300, 687)).toBeUndefined();
+	expect(why(1000, 6225, "starshine")).toBe(no);
+	expect(why(1400, 6225, "starshine")).toBeUndefined();
+	expect(why(500, 5000, "void_dust")).toBe(no);
+	expect(why(1280, 4800, "void_dust")).toBeUndefined();
+	expect(why(600, 687, "hot_cell")).toBeUndefined();
+	// Cargo it has no record of.
+	expect(why(600, 5000)).toBe(no);
 });
 
 describe("smuggling as spare work", () => {

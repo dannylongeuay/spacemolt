@@ -172,10 +172,13 @@ export class World {
 		if (!old || old.at <= seen.at) this.pirates.set(seen.systemId, seen);
 	}
 
-	/** Pirates met in a system within `config.pirateSeenMs`, if any. */
-	piratesIn(systemId: string): PirateSighting | undefined {
+	/** Pirates met in a system within `maxAgeMs`, if any. */
+	piratesIn(
+		systemId: string,
+		maxAgeMs: number = config.pirateSeenMs,
+	): PirateSighting | undefined {
 		const p = this.pirates.get(systemId);
-		return p && Date.now() - p.at <= config.pirateSeenMs ? p : undefined;
+		return p && Date.now() - p.at <= maxAgeMs ? p : undefined;
 	}
 
 	flush(): Promise<void> {

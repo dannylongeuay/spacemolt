@@ -179,8 +179,13 @@ it drops the hunts and bounties that got nowhere and runs missions within
 bounties) only while some player met pirates within its full reach in the last
 `pirateSeenMs` (48h), and goes there first; sightings come from every player's
 action log. Otherwise it stays on missions, looking again every
-`huntProspectMs` (30 min), and flies to far boards for
-`hunterTripMinProfit` (2,000cr) instead of `boardTripMinProfit`. Those missions buy no cargo modules or hulls: its
+`huntProspectMs` (30 min), and every `huntScoutEveryMs` (6h) scouts for
+pirates for up to `huntScoutMs` (1h): older sightings first, then lawless
+belts, taking no jobs and leaving wildlife alone. Meeting some starts a hunt.
+On missions it flies to far boards for
+`hunterTripMinProfit` (2,000cr) instead of `boardTripMinProfit`, takes nothing
+under `missionMinCredits`, and each rest after a dry tour that follows
+another without earnings is twice as long, up to `hunterRestMaxMs` (4h). Those missions buy no cargo modules or hulls: its
 money goes into its combat fit when it is back at hunting. A new hull ends
 the missions and starts the hour over: what the old one earned says nothing
 about it. Attacked
@@ -203,9 +208,10 @@ The mission runner with role `smuggler` takes smuggling jobs first:
 Customs fine contraband at twice its value (`customsFineMultiplier`; every
 empire bans the same 8 items), so it only takes a job if it could pay the
 fine for everything it would carry: a fine it can't pay means 24h detention.
-About 3.5% of runs are caught (`customsFineRisk`), so that share of the fine
-counts as a cost: a job must pay `missionMinCredits` (200cr) beyond it. That
-rules out poorly paid Starshine and Void Dust, and keeps cheap contraband.
+About 3-6% of jobs are caught, depending on the cargo (`customsRisk`), and a
+caught one costs the goods on top of the fine: that share of three times their
+value counts as a cost, and a job must pay `missionMinCredits` (200cr) beyond
+it. That rules out most Starshine, and the worst paid jobs with other goods.
 
 **Fallback work**: smuggling jobs are scarce on some boards, so it fills
 slots with the mission runner's ordinary deliveries and visits, but always

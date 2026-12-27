@@ -11,6 +11,9 @@ function setup(pay: number) {
 			did.push("hunt");
 			purse.credits += pay;
 		},
+		scout: async () => {
+			did.push("scout");
+		},
 		defend: async () => {
 			did.push("defend");
 		},
@@ -66,6 +69,9 @@ test("a new hull gets a full hunting trial of its own", async () => {
 			step: async () => {
 				s.did.push("hunt");
 			},
+			scout: async () => {
+				s.did.push("scout");
+			},
 			defend: async () => {},
 			dropIdleHunts: async () => {},
 		},
@@ -105,6 +111,9 @@ test("with no pirates in reach it runs missions, and hunts once some are met", a
 		{
 			step: async () => {
 				did.push("hunt");
+			},
+			scout: async () => {
+				did.push("scout");
 			},
 			defend: async () => {},
 			dropIdleHunts: async () => {
@@ -165,6 +174,9 @@ test("on missions it trades when there are none, and ends a run before hunting",
 			step: async () => {
 				did.push("hunt");
 			},
+			scout: async () => {
+				did.push("scout");
+			},
 			defend: async () => {},
 			dropIdleHunts: async () => {},
 		},
@@ -185,4 +197,48 @@ test("on missions it trades when there are none, and ends a run before hunting",
 	await work.step();
 	await work.step();
 	expect(did).toEqual(["mission", "trade", "trade", "hunt"]);
+});
+
+test("with no pirates met it scouts now and then, and hunts if it finds some", async () => {
+	const s = setup(0);
+	let pirates = false;
+	const work = new HunterWork(
+		{
+			step: async () => {
+				s.did.push("hunt");
+			},
+			scout: async () => {
+				s.did.push("scout");
+			},
+			defend: async () => {},
+			dropIdleHunts: async () => {},
+		},
+		s.missions,
+		() => 0,
+		undefined,
+		() => s.clock.now,
+		undefined,
+		undefined,
+		() => pirates,
+	);
+	await work.step();
+	s.clock.now = config.huntScoutEveryMs;
+	s.missions.flying = true;
+	await work.step();
+	s.missions.flying = false;
+	await work.step();
+	expect(s.did).toEqual(["mission", "mission", "scout"]);
+	expect(work.label()).toBe("scouting");
+	expect(work.onMissions).toBe(false);
+	// Nothing found in time: back to missions until the next one is due.
+	s.clock.now += config.huntScoutMs;
+	await work.step();
+	expect(s.did.at(-1)).toBe("mission");
+	s.clock.now += config.huntScoutEveryMs;
+	await work.step();
+	expect(s.did.at(-1)).toBe("scout");
+	pirates = true;
+	await work.step();
+	expect(s.did.at(-1)).toBe("hunt");
+	expect(work.label()).toBe("hunter");
 });

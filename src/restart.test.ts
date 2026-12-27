@@ -86,7 +86,7 @@ test("missions kept from before hulls were noted, or in another one, end", async
 		]);
 		const step = async () => {};
 		const work = new HunterWork(
-			{ step, defend: step, dropIdleHunts: step },
+			{ step, scout: step, defend: step, dropIdleHunts: step },
 			missions([]),
 			() => 0,
 			undefined,
@@ -112,7 +112,7 @@ for (const kind of ["hunter", "miner"] as const)
 			};
 			return kind === "hunter"
 				? new HunterWork(
-						{ step, defend: step, dropIdleHunts: async () => {} },
+						{ step, scout: step, defend: step, dropIdleHunts: async () => {} },
 						missions(did),
 						() => 0,
 						undefined,

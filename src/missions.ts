@@ -188,6 +188,8 @@ export class MissionBot {
 	/** Boards flown to on a dry tour since it last rested, and until when it rests. */
 	private toured = 0;
 	private restUntil?: number;
+	/** How long the last rest was to be, and credits when it began. */
+	private lastRest?: { ms: number; credits: number };
 	/** Taking no smuggling or courier jobs: a shipyard trip is due (since `holdSince`). */
 	private holdCargoJobs = false;
 	private holdSince?: number;
@@ -204,6 +206,10 @@ export class MissionBot {
 	takeJobs: () => boolean = () => true;
 	/** Least a trip to a board beyond its range should earn. */
 	tripMinProfit = config.boardTripMinProfit;
+	/** Least pay it ever takes, however far its reach (see `minPay`). */
+	leastPay = 1;
+	/** Rests in a row without earnings double, up to this (see `rest`). */
+	maxRestMs: number = config.restMs;
 	/** Flying for a mission, as of the last step. */
 	flying = false;
 	/** When it last turned to fallback work. */
@@ -357,13 +363,21 @@ export class MissionBot {
 		return goods;
 	}
 
-	/** What customs cost a smuggling job on average (see `customsFineRisk`). */
-	private likelyFine(offer: Offer): number {
+	/**
+	 * What customs cost a smuggling job on average (see `customsRisk`): the
+	 * fine, and the goods, which are owed to the fixer or were paid for.
+	 */
+	private likelyLoss(offer: Offer): number {
+		const goods = this.cargoFor(offer);
 		const value = Math.max(
 			offer.cargo_liability ?? 0,
-			this.contrabandValue(this.cargoFor(offer)),
+			this.contrabandValue(goods),
 		);
-		return value * config.customsFineMultiplier * config.customsFineRisk;
+		const risks = Object.keys(goods).flatMap(
+			(id) => config.customsRisk[id] ?? [],
+		);
+		const risk = risks.length ? Math.max(...risks) : config.customsRisk.default;
+		return value * (config.customsFineMultiplier + 1) * risk;
 	}
 
 	private get here(): string | undefined {
@@ -425,11 +439,13 @@ export class MissionBot {
 	/** Least pay worth taking: halved at reach 1, anything from reach 2. */
 	private get minPay(): number {
 		const level = this.mode === "starter" ? 0 : this.reach.level;
-		return level >= 2
-			? 1
-			: level >= 1
-				? Math.round(config.missionMinCredits / 2)
-				: config.missionMinCredits;
+		const pay =
+			level >= 2
+				? 1
+				: level >= 1
+					? Math.round(config.missionMinCredits / 2)
+					: config.missionMinCredits;
+		return Math.max(pay, this.leastPay);
 	}
 
 	private stationName(baseId: string): string {
@@ -583,9 +599,9 @@ export class MissionBot {
 			return `pays ${offer.rewards.credits}cr`;
 		if (
 			smuggling &&
-			offer.rewards.credits - this.likelyFine(offer) < config.missionMinCredits
+			offer.rewards.credits - this.likelyLoss(offer) < config.missionMinCredits
 		)
-			return "pays too little for the likely fine";
+			return "pays too little for the customs risk";
 		const objectives = offer.objectives ?? [];
 		if (!objectives.length) return "no objectives";
 		for (const o of objectives) {
@@ -693,9 +709,9 @@ export class MissionBot {
 		const jobs = offers
 			.flatMap((o) => {
 				const e = this.estimate(o, at);
-				const fine = this.isSmuggling(o) ? this.likelyFine(o) : 0;
+				const loss = this.isSmuggling(o) ? this.likelyLoss(o) : 0;
 				return e?.sure
-					? [{ ...e, profit: o.rewards.credits - e.cost - fine }]
+					? [{ ...e, profit: o.rewards.credits - e.cost - loss }]
 					: [];
 			})
 			.sort((a, b) => b.profit - a.profit);
@@ -772,13 +788,21 @@ export class MissionBot {
 	 * After a dry tour that went on for `dryTourBoards` more boards: stay put
 	 * for `restMs`, where players found most jobs, rather than burn fuel on
 	 * more. Jobs known elsewhere and trade runs are still taken, and any job
-	 * ends it (see `noteBoard`). Returns whether it is resting.
+	 * ends it (see `noteBoard`). Rests that follow one another without
+	 * earnings double up to `maxRestMs`. Returns whether it is resting.
 	 */
 	private async rest(missions: Missions): Promise<boolean> {
 		const now = Date.now();
 		if (this.restUntil === undefined) {
 			if (this.toured < config.dryTourBoards) return false;
-			this.restUntil = now + config.restMs;
+			const credits = this.account.credits ?? 0;
+			const last = this.lastRest;
+			const ms =
+				last && credits - last.credits < config.restMinProfit
+					? Math.min(last.ms * 2, this.maxRestMs)
+					: config.restMs;
+			this.lastRest = { ms, credits };
+			this.restUntil = now + ms;
 			const here = this.dockedBase;
 			const world = this.memory.world;
 			const dist = this.memory.distances(
@@ -797,7 +821,7 @@ export class MissionBot {
 				jobs = world.jobsAt(poi.baseId);
 			}
 			log.info(
-				`${this.toured} more boards with nothing doable: resting up to ${config.restMs / 60_000} min${best ? ` at ${best.name}` : " here"}`,
+				`${this.toured} more boards with nothing doable: resting up to ${ms / 60_000} min${best ? ` at ${best.name}` : " here"}`,
 			);
 			if (best) {
 				await this.goToBoard(best);
@@ -905,7 +929,7 @@ export class MissionBot {
 			if (activeSystems.has(sys)) shared = true;
 		}
 		const pay = this.isSmuggling(offer)
-			? offer.rewards.credits - this.likelyFine(offer)
+			? offer.rewards.credits - this.likelyLoss(offer)
 			: offer.rewards.credits;
 		return (pay / (1 + jumps)) * (shared ? 1.5 : 1);
 	}

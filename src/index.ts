@@ -171,8 +171,12 @@ async function openSeat(
 	 */
 	const sideMissions =
 		role instanceof MissionBot ? undefined : new MissionBot(pilot, "missions");
-	if (sideMissions && profile.role === "hunter")
+	if (sideMissions && profile.role === "hunter") {
 		sideMissions.tripMinProfit = config.hunterTripMinProfit;
+		// Tiny jobs cut its rests short for another round of the boards.
+		sideMissions.leastPay = config.missionMinCredits;
+		sideMissions.maxRestMs = config.hunterRestMaxMs;
+	}
 	const trader = new Trader(pilot, {
 		range: () =>
 			role instanceof MissionBot
